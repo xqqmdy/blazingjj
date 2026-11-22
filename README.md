@@ -11,7 +11,7 @@ Built in Rust with Ratatui. Interacts with `jj` CLI.
 ## Features
 
 - Log
-  - Scroll through the jj log and view change details
+  - Scroll through the jj log and view change details, including per file diff statistics before the patch
   - Create new changes from selected change with `n`, as its child or spliced
     in before or after it
   - Mark several changes with `Space` to make them the parents of a new change
@@ -133,6 +133,7 @@ You can optionally configure the following options through your jj config:
   - If `blazingjj.diff-tool` is not set but `ui.diff.tool` is, the latter will be used
 - `blazingjj.diff-pager`: Specify a pager rendering the Git format diff, like [delta](https://github.com/dandavison/delta): `jj config set --user blazingjj.diff-pager '["delta", "--width=$width", "--line-numbers"]'`
   - The pager reads the diff on standard input and writes its rendering to standard output; it must not page, since blazingjj shows the output itself
+  - In Log, blazingjj shows the commit header and diff statistics above the pager output. Only the patch is sent to the pager.
   - `$width` in an argument stands for the columns the details panel has, which a pager that cannot find out for itself needs to be told
   - Setting it makes `pager` the default format, unless `blazingjj.diff-format` says otherwise, and adds it to what `w` toggles through
   - A delta named here is run as you spelled it out, which is not the `delta` format the app runs itself; both are toggled through where both are there

@@ -35,6 +35,7 @@ use crate::ui::Tab;
 use crate::ui::dialog::BookmarkNamePopup;
 use crate::ui::dialog::bookmarks_context_menu;
 use crate::ui::panel::CommitShowPanel;
+use crate::ui::panel::CommitShowSubject;
 use crate::ui::panel::ListPane;
 use crate::ui::panel::MouseInput;
 use crate::ui::panel::copy_marked;
@@ -166,7 +167,9 @@ impl BookmarksTab {
             .iter()
             .flatten()
             .filter_map(|line| match line {
-                BookmarkLine::Parsed { head, .. } => Some(head.clone()),
+                BookmarkLine::Parsed { head, .. } => {
+                    Some(CommitShowSubject::Bookmark(head.clone()))
+                }
                 BookmarkLine::Unparsable(_) => None,
             })
             .collect();
@@ -217,7 +220,8 @@ impl BookmarksTab {
             }
             _ => (None, " Bookmark ".to_owned()),
         };
-        self.bookmark_panel.show(head, title);
+        self.bookmark_panel
+            .show(head.map(CommitShowSubject::Bookmark), title);
     }
 
     fn scroll_bookmarks(&mut self, scroll: isize) {

@@ -45,6 +45,7 @@ use crate::ui::dialog::log_context_menu;
 use crate::ui::dialog::push_menu;
 use crate::ui::dialog::relative_select;
 use crate::ui::panel::CommitShowPanel;
+use crate::ui::panel::CommitShowSubject;
 use crate::ui::panel::LogPanel;
 use crate::ui::panel::MouseInput;
 use crate::ui::panel::copy_marked;
@@ -195,7 +196,13 @@ impl<'a> LogTab<'a> {
         };
 
         self.log_panel.show(log, title);
-        self.head_panel.set_active(self.log_panel.items());
+        self.head_panel.set_active(
+            self.log_panel
+                .items()
+                .into_iter()
+                .map(CommitShowSubject::Log)
+                .collect(),
+        );
         self.sync_head_output();
     }
 
@@ -203,7 +210,8 @@ impl<'a> LogTab<'a> {
     fn sync_head_output(&mut self) {
         self.head = self.log_panel.selected.clone();
         let title = format!(" Details for {} ", self.head.change_id);
-        self.head_panel.show(Some(self.head.clone()), title);
+        self.head_panel
+            .show(Some(CommitShowSubject::Log(self.head.clone())), title);
     }
 
     fn selected_position(&self) -> Option<Position> {

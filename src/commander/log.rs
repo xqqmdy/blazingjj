@@ -7,11 +7,13 @@ It is mostly used in the [log tab][crate::ui::tab::log] module.
 
 use std::fmt::Display;
 use std::hash::Hash;
+use std::sync::LazyLock;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use itertools::Itertools;
+use regex::Regex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
@@ -21,6 +23,7 @@ use crate::commander::CommandError;
 use crate::commander::Commander;
 use crate::commander::JjCommand;
 use crate::commander::RemoveEndLine;
+use crate::commander::cancel::CancelToken;
 use crate::commander::ids::ChangeId;
 use crate::commander::ids::CommitId;
 use crate::commander::revset::Revset;
@@ -210,6 +213,14 @@ pub(super) fn parse_record<T: DeserializeOwned>(text: &str) -> Result<T> {
         .ok_or_else(|| RecordParseError(text.to_owned()).into())
 }
 
+/// The default formatter can be a stat itself. To detect that the entire
+/// body is already present, disregard only the leading style changes that
+/// jj can omit when the show template has left the same style active.
+fn without_leading_styles(body: &str) -> &str {
+    static STYLES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\x1b\[[0-9;]*m)+").unwrap());
+    &body[STYLES.find(body).map_or(0, |styles| styles.end())..]
+}
+
 impl Commander {
     fn execute_jj_log(
         &self,
@@ -376,6 +387,41 @@ impl Commander {
         command
     }
 
+    /// Show a commit with a diffstat before the patch, without updating the working copy.
+    #[instrument(level = "trace", skip(self, cancel))]
+    pub fn run_jj_commit_show_with_stat(
+        &self,
+        commit_id: &CommitId,
+        diff_format: &DiffFormat,
+        cancel: &CancelToken,
+    ) -> Result<String, CommandError> {
+        let run = |command: JjCommand| {
+            command
+                .ignore_working_copy()
+                .color()
+                .run_cancellable(cancel)
+        };
+        if !diff_format.supports_inline_stat() {
+            return run(self.build_jj_commit_show(commit_id, diff_format, true));
+        }
+
+        let revision = commit_id.as_str();
+        let show_with_stat = vec!["show", revision, "--stat"];
+        let paged = diff_format.pager().is_some();
+        if !paged && !matches!(diff_format, DiffFormat::DiffTool(None)) {
+            return run(self.jj_diff(show_with_stat, diff_format));
+        }
+
+        // A stat on its own suppresses jj's default patch. Pagers also only
+        // need the Git patch, so keep the stat outside their input.
+        let mut output = run(self.jj(show_with_stat))?;
+        let patch = run(self.jj_diff(vec!["show", revision, "--template", "''"], diff_format))?;
+        if paged || !output.ends_with(without_leading_styles(&patch)) {
+            output.push_str(&patch);
+        }
+        Ok(output)
+    }
+
     /// Get the current head.
     /// Maps to `jj log -r @`
     #[instrument(level = "trace", skip(self))]
@@ -496,8 +542,8 @@ mod tests {
     use insta::assert_debug_snapshot;
 
     use super::*;
-    use crate::commander::cancel::CancelToken;
     use crate::commander::tests::TestRepo;
+    use crate::commander::tests::pager;
 
     fn head(
         change_id: &str,
@@ -630,6 +676,174 @@ mod tests {
         let _bound = settings.bind_to_scope();
 
         assert_debug_snapshot!(show);
+
+        Ok(())
+    }
+
+    const TWO_FILE_STAT: &str = "2 files changed, 2 insertions(+), 0 deletions(-)";
+
+    fn repo_with_two_changed_files() -> Result<(TestRepo, CommitId)> {
+        let repo = TestRepo::new()?;
+        fs::write(repo.directory.path().join("README"), "sample\n")?;
+        fs::write(repo.directory.path().join("notes.txt"), "notes\n")?;
+        let head = repo.commander.get_current_head()?;
+        Ok((repo, head.commit_id))
+    }
+
+    #[test]
+    fn commit_show_puts_the_full_stat_before_the_patch() -> Result<()> {
+        let (repo, commit_id) = repo_with_two_changed_files()?;
+        for (format, patch) in [
+            (DiffFormat::Git, "diff --git"),
+            (DiffFormat::ColorWords, "Added regular file"),
+            (DiffFormat::DiffTool(Some(":git".to_owned())), "diff --git"),
+        ] {
+            let show = repo.commander.run_jj_commit_show_with_stat(
+                &commit_id,
+                &format,
+                &CancelToken::new(),
+            )?;
+            let (before_patch, _) = show.split_once(patch).expect("the selected patch is shown");
+            assert!(before_patch.starts_with("Commit ID: "), "{show}");
+            assert!(before_patch.contains("README    | 1 +"), "{show}");
+            assert!(before_patch.contains("notes.txt | 1 +"), "{show}");
+            assert!(
+                before_patch.ends_with(&format!("{TWO_FILE_STAT}\n")),
+                "{show}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn commit_show_does_not_add_a_stat_to_an_explicit_short_format() -> Result<()> {
+        let (repo, commit_id) = repo_with_two_changed_files()?;
+        let short_tools = [":summary", ":stat", ":types", ":name-only"]
+            .map(|tool| DiffFormat::DiffTool(Some(tool.to_owned())));
+        for format in [DiffFormat::Summary, DiffFormat::Stat]
+            .into_iter()
+            .chain(short_tools)
+        {
+            let show = repo.commander.run_jj_commit_show_with_stat(
+                &commit_id,
+                &format,
+                &CancelToken::new(),
+            )?;
+            assert_eq!(
+                show,
+                repo.commander
+                    .build_jj_commit_show(&commit_id, &format, true)
+                    .run()?
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn commit_show_keeps_explicit_and_default_diff_tools_at_the_panel_width() -> Result<()> {
+        let (mut repo, commit_id) = repo_with_two_changed_files()?;
+        let commander = &mut repo.commander;
+        commander.limit_width(52);
+        commander.jj_config_toml.as_mut().unwrap().extend([
+            r#"templates.show='"Custom header\n"'"#.to_owned(),
+            r#"merge-tools.stat-probe.program="sh""#.to_owned(),
+            r#"merge-tools.stat-probe.diff-args=["-c", "printf 'TOOL:%s:%s\\n' \"$COLUMNS\" \"$1\"", "sh", "$width"]"#.to_owned(),
+            r#"ui.diff-formatter=":git""#.to_owned(),
+            r#""--scope"=[{ "--when".commands = ["show"], ui.diff-formatter = "stat-probe" }]"#.to_owned(),
+        ]);
+
+        for format in [
+            DiffFormat::DiffTool(Some("stat-probe".to_owned())),
+            DiffFormat::DiffTool(None),
+        ] {
+            let show =
+                commander.run_jj_commit_show_with_stat(&commit_id, &format, &CancelToken::new())?;
+            let (before_patch, tool) = show.split_once("TOOL:").expect("the diff tool ran");
+            assert_eq!(tool, "52:52\n");
+            assert!(before_patch.starts_with("Custom header\n"), "{show}");
+            assert!(
+                before_patch.ends_with(&format!("{TWO_FILE_STAT}\n")),
+                "{show}"
+            );
+            assert_eq!(show.matches("Custom header").count(), 1);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn commit_show_uses_a_default_stat_only_once_with_colored_metadata() -> Result<()> {
+        let (mut repo, commit_id) = repo_with_two_changed_files()?;
+        let commander = &mut repo.commander;
+        commander.force_no_color = false;
+        commander.jj_config_toml.as_mut().unwrap().extend([
+            r#"ui.diff-formatter=":stat""#.to_owned(),
+            r#"templates.show='"Custom header"'"#.to_owned(),
+            r#"colors."show commit"="red""#.to_owned(),
+            r#"colors."diff stat"="red""#.to_owned(),
+        ]);
+
+        let show = commander.run_jj_commit_show_with_stat(
+            &commit_id,
+            &DiffFormat::DiffTool(None),
+            &CancelToken::new(),
+        )?;
+        let explicit_stat = commander
+            .build_jj_commit_show(&commit_id, &DiffFormat::Stat, true)
+            .color()
+            .run()?;
+        assert!(explicit_stat.contains("\x1b["));
+        assert_eq!(show, explicit_stat);
+
+        Ok(())
+    }
+
+    #[test]
+    fn commit_show_keeps_the_stat_outside_pagers() -> Result<()> {
+        let (mut repo, commit_id) = repo_with_two_changed_files()?;
+        let commander = &mut repo.commander;
+        commander.limit_width(52);
+        let pager = pager(
+            r#"["sh", "-c", "printf 'PAGER:%s:%s\\n' \"$COLUMNS\" \"$1\"; sed -n '/^diff --git/p'", "sh", "$width"]"#,
+        );
+        for format in [
+            DiffFormat::Pager(pager.clone()),
+            DiffFormat::Delta(Box::new(pager)),
+        ] {
+            let output =
+                commander.run_jj_commit_show_with_stat(&commit_id, &format, &CancelToken::new())?;
+            let (header, patch) = output.split_once("PAGER:52:52\n").expect("the pager ran");
+            assert!(header.ends_with(&format!("{TWO_FILE_STAT}\n")), "{output}");
+            assert_eq!(patch.lines().count(), 2, "{output}");
+            assert!(patch.lines().all(|line| line.starts_with("diff --git")));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn commit_show_scales_the_stat_even_with_a_width_independent_patch() -> Result<()> {
+        let mut repo = TestRepo::new()?;
+        let file = "a-very-long-name-that-is-truncated-in-a-narrow-diffstat.txt";
+        fs::write(repo.directory.path().join(file), "line\n".repeat(100))?;
+        let commit_id = repo.commander.get_current_head()?.commit_id;
+        let mut show = |width| {
+            repo.commander.limit_width(width);
+            repo.commander.run_jj_commit_show_with_stat(
+                &commit_id,
+                &DiffFormat::Git,
+                &CancelToken::new(),
+            )
+        };
+        let narrow = show(40)?;
+        let wide = show(100)?;
+        let (narrow_header, narrow_patch) = narrow.split_once("diff --git").unwrap();
+        let (wide_header, wide_patch) = wide.split_once("diff --git").unwrap();
+        assert!(!narrow_header.contains(file), "{narrow_header}");
+        assert!(wide_header.contains(file), "{wide_header}");
+        assert_eq!(narrow_patch, wide_patch);
 
         Ok(())
     }

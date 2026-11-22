@@ -99,6 +99,18 @@ impl DiffFormat {
             DiffFormat::DiffTool(None) => vec![],
         }
     }
+
+    /// Whether the format leaves room for a diffstat before its patch.
+    pub(crate) fn supports_inline_stat(&self) -> bool {
+        match self {
+            DiffFormat::Summary | DiffFormat::Stat => false,
+            DiffFormat::DiffTool(Some(tool)) => !matches!(
+                tool.as_str(),
+                ":summary" | ":stat" | ":types" | ":name-only"
+            ),
+            _ => true,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

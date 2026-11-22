@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `=` toggles the diff between the configured split and the full body in Files
   and Log without changing the selected item.
+- Log shows per file diff statistics and totals before the patch.
 - Rebasing moves all of the marked changes at once, rather than the working
   copy alone
 - Duplicating copies all of the marked changes at once, rather than the

@@ -301,6 +301,7 @@ mod tests {
     use crate::commander::ids::CommitId;
     use crate::commander::log::Head;
     use crate::env::DiffFormat;
+    use crate::ui::panel::CommitShowSubject;
     use crate::ui::panel::OutputKey;
 
     /// Long enough that a missing result is a failure, not a slow machine.
@@ -325,7 +326,10 @@ mod tests {
         };
         TaskSlot::CommitShow(
             TabId::Log,
-            OutputRequest::new(CommitShowKey::new(head, DiffFormat::Git), 0),
+            OutputRequest::new(
+                CommitShowKey::new(CommitShowSubject::Log(head), DiffFormat::Git),
+                0,
+            ),
         )
     }
 
