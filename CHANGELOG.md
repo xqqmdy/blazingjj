@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `=` toggles the diff between the configured split and the full body in Files
+  and Log without changing the selected item.
 - Rebasing moves all of the marked changes at once, rather than the working
   copy alone
 - Duplicating copies all of the marked changes at once, rather than the
@@ -324,6 +326,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A terminal resize or diff expansion requests a new rendering at the panel's
+  current inner width without waiting for a keypress or repository poll.
 - A stale working copy no longer makes the app fail to start: it asks whether
   to update it, and quits if you would rather do it yourself
 - A working copy that goes stale while the app is running now puts the same

@@ -119,12 +119,13 @@ impl<K: OutputKey> OutputPanel<K> {
         self.update();
     }
 
-    /// Make sure what the panel is to show is on its way. This is where
-    /// the width the panel got in the last frame enters the request, and
-    /// asking is a no-op once the output is cached or already being
-    /// produced.
+    /// Make sure the panel has asked for what it is to show at the
+    /// width it was last drawn at.
     pub fn update(&mut self) {
-        let panel_width = self.panel.columns() as usize;
+        self.update_for_width(self.panel.columns() as usize);
+    }
+
+    fn update_for_width(&mut self, panel_width: usize) {
         let request = self.subject.clone().map(|subject| {
             OutputRequest::new(K::new(subject, self.diff_format.clone()), panel_width)
         });
@@ -154,20 +155,14 @@ impl<K: OutputKey> OutputPanel<K> {
         let Some(request) = self.request.clone() else {
             return;
         };
-        if self.cache.is_fresh(&request) {
+        // There is nothing to fill before the first frame or when the
+        // panel does not have room for content.
+        if panel_width == 0 || self.cache.is_fresh(&request) {
             self.wait.end();
             return;
         }
 
         self.wait.begin();
-
-        // The panel reports the width it was drawn at last, so before the
-        // first frame there is no width to produce for yet. The wait keeps
-        // the main loop coming back until there is.
-        if panel_width == 0 {
-            return;
-        }
-
         self.submit(request);
     }
 
@@ -277,6 +272,12 @@ impl<K: OutputKey> OutputPanel<K> {
     }
 
     pub fn draw(&mut self, f: &mut Frame<'_>, area: Rect) {
+        // Layout only knows the new width here. Ask for it now rather
+        // than waiting for another input event or repo poll to wake us.
+        let columns = DetailsPanel::columns_at(area);
+        if columns != self.panel.columns() {
+            self.update_for_width(columns as usize);
+        }
         let shown = self.to_render();
         let title = match &shown {
             Some(shown) => shown.title.clone(),
@@ -296,7 +297,7 @@ impl<K: OutputKey> OutputPanel<K> {
             // Read new content from its top, but stay put while what is
             // on screen is only being produced again
             let on_screen = self.shown.as_ref().map(|shown| &shown.key);
-            if !stands_in_for(on_screen, &shown.key) {
+            if !same_document(on_screen, &shown.key) {
                 self.panel.scroll_to(0);
             }
 
@@ -358,13 +359,15 @@ fn ahead_of<'a, S: PartialEq>(active: &'a [S], shown: &S, count: usize) -> &'a [
     &active[start..(start + count).min(active.len())]
 }
 
-/// Whether what is on screen is the same content as `wanted`, only
-/// produced again. Content that may stand in for nothing never is.
-fn stands_in_for<K: OutputKey>(on_screen: Option<&K>, wanted: &K) -> bool {
-    let Some(identity) = wanted.identity() else {
-        return false;
-    };
-    on_screen.and_then(K::identity) == Some(identity)
+/// Whether what is on screen is another rendering of `wanted` or can
+/// stand in for it. A divergent change can only match its own key.
+fn same_document<K: OutputKey>(on_screen: Option<&K>, wanted: &K) -> bool {
+    on_screen.is_some_and(|on_screen| {
+        on_screen == wanted
+            || wanted
+                .identity()
+                .is_some_and(|identity| on_screen.identity() == Some(identity))
+    })
 }
 
 impl<K: OutputKey> PanelMouseInput for OutputPanel<K> {
@@ -375,7 +378,154 @@ impl<K: OutputKey> PanelMouseInput for OutputPanel<K> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::sync::mpsc::Receiver;
+    use std::time::Duration;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
     use super::*;
+    use crate::background_tasks::TaskSlot;
+    use crate::commander::cancel::CancelToken;
+    use crate::env::set_test_env;
+    use crate::event::AppEvent;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct WidthKey(DiffFormat);
+
+    impl OutputKey for WidthKey {
+        type Subject = ();
+        type Identity = ();
+
+        const COMMAND: &'static str = "render test output";
+
+        fn new((): (), format: DiffFormat) -> Self {
+            Self(format)
+        }
+
+        fn format(&self) -> &DiffFormat {
+            &self.0
+        }
+
+        fn identity(&self) -> Option<()> {
+            // A divergent change has no identity for a different key
+            // to stand in for, but must keep its own scroll anchor.
+            None
+        }
+
+        fn render_width(&self, panel_width: usize) -> usize {
+            self.0.render_width(panel_width)
+        }
+
+        fn run(&self, width: usize, _cancel: &CancelToken) -> TaskOutput {
+            let lines = if width >= 100 { 5 } else { 80 };
+            Ok((1..=lines)
+                .map(|row| format!("row {row:02}, width {width}\n"))
+                .collect())
+        }
+
+        fn slot(_owner: TabId, _request: OutputRequest<Self>) -> TaskSlot {
+            // There is only one outstanding render in this fixture.
+            TaskSlot::RepoOpId
+        }
+    }
+
+    fn fixture(format: DiffFormat) -> (OutputPanel<WidthKey>, Receiver<AppEvent>) {
+        set_test_env();
+        let (sender, receiver) = mpsc::channel();
+        let mut panel = OutputPanel::new(TabId::Files, BackgroundTasks::new(sender));
+        panel.diff_format = format;
+        panel.show(Some(()), " Test ".to_owned());
+        (panel, receiver)
+    }
+
+    /// Draw just the details panel, inset from the left for a split, and
+    /// return its first line of text from the test terminal.
+    fn draw(
+        panel: &mut OutputPanel<WidthKey>,
+        terminal: &mut Terminal<TestBackend>,
+        left: u16,
+    ) -> String {
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                panel.draw(f, Rect::new(left, area.y, area.width - left, area.height));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (left..buffer.area.width)
+            .map(|x| buffer[(x, 1)].symbol())
+            .collect()
+    }
+
+    fn finish_render(
+        panel: &mut OutputPanel<WidthKey>,
+        receiver: &Receiver<AppEvent>,
+        width: usize,
+    ) -> OutputRequest<WidthKey> {
+        assert!(panel.needs_periodic_redraw());
+        let AppEvent::TaskDone(result) = receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected a render result");
+        };
+        assert!(
+            result
+                .output
+                .as_ref()
+                .unwrap()
+                .starts_with(&format!("row 01, width {width}\n"))
+        );
+        let request = OutputRequest::new(WidthKey(panel.diff_format.clone()), width);
+        assert_eq!(panel.request.as_ref(), Some(&request));
+        panel.background_tasks.finish(&result);
+        panel.task_done(request.clone(), result.output);
+        request
+    }
+
+    #[test]
+    fn drawing_at_a_new_width_schedules_output_even_without_updates() {
+        let (mut panel, receiver) = fixture(DiffFormat::DiffTool(None));
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+
+        draw(&mut panel, &mut terminal, 60);
+        let split_request = finish_render(&mut panel, &receiver, 56);
+        assert!(draw(&mut panel, &mut terminal, 60).contains("row 01, width 56"));
+        panel.handle_event(DetailsPanelEvent::ToggleWrap);
+        panel.handle_event(DetailsPanelEvent::ScrollDownPage);
+        assert!(draw(&mut panel, &mut terminal, 60).contains("row 19, width 56"));
+
+        // A cached narrow document stays up until the full width render
+        // arrives. The shorter wide render cannot show the old anchor.
+        assert!(draw(&mut panel, &mut terminal, 0).contains("row 19, width 56"));
+        finish_render(&mut panel, &receiver, 116);
+        panel.task_done(split_request, Ok("late narrow output".to_owned()));
+        assert!(draw(&mut panel, &mut terminal, 0).contains("row 01, width 116"));
+
+        // The terminal itself gets narrower, without a tab toggle or any
+        // periodic update to notice it. The longer output restores row 19.
+        terminal.backend_mut().resize(100, 20);
+        draw(&mut panel, &mut terminal, 0);
+        finish_render(&mut panel, &receiver, 96);
+        assert!(draw(&mut panel, &mut terminal, 0).contains("row 19, width 96"));
+
+        terminal.backend_mut().resize(120, 20);
+        draw(&mut panel, &mut terminal, 60);
+        finish_render(&mut panel, &receiver, 56);
+        assert!(draw(&mut panel, &mut terminal, 60).contains("row 19, width 56"));
+    }
+
+    #[test]
+    fn a_cached_width_independent_document_does_not_run_again() {
+        let (mut panel, receiver) = fixture(DiffFormat::Git);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+
+        draw(&mut panel, &mut terminal, 60);
+        finish_render(&mut panel, &receiver, 0);
+        assert!(draw(&mut panel, &mut terminal, 0).contains("row 01, width 0"));
+        assert!(!panel.needs_periodic_redraw());
+        assert!(!panel.background_tasks.is_running(&TaskSlot::RepoOpId));
+    }
 
     const ACTIVE: [u32; 5] = [1, 2, 3, 4, 5];
 

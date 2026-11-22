@@ -25,6 +25,7 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Text;
+use ratatui::widgets::Block;
 use ratatui::widgets::Padding;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Scrollbar;
@@ -49,7 +50,8 @@ pub struct DetailsPanel {
     panel_rect: Rect,
     /// Area used for rendering content of panel
     content_rect: Rect,
-    /// First line of content that is visible
+    /// First line the user wants to see, which may temporarily be beyond
+    /// what a narrower document or taller panel can put at the top.
     scroll: u16,
     /// Total number of lines in content, however many rows they take to
     /// show.
@@ -200,9 +202,8 @@ impl<'a> DetailContent<'a> for LargeStringContent<'a> {
         panel.content_rect = area;
         // Update total length. This is used by the scroll bar
         panel.lines = self.large_string.lines() as u16;
-        panel.clamp_scroll();
         // Extract visible part of content
-        let top_line = panel.scroll as usize;
+        let top_line = panel.top_line() as usize;
         let line_count = area.height as usize;
         let content_text = self.large_string.render(top_line, line_count);
         Paragraph::new(content_text)
@@ -217,13 +218,12 @@ impl<'a> DetailContent<'a> for TextContent<'a> {
     fn render_as_paragraph(&self, panel: &mut DetailsPanel, area: Rect) -> Paragraph<'_> {
         panel.content_rect = area;
         panel.lines = self.text.lines.len() as u16;
-        panel.clamp_scroll();
 
         // Cut the visible lines out rather than letting the paragraph
         // scroll, which counts the rows a wrapped line takes and would
         // leave the scroll position naming another line than it does for
         // the scrollbar and for what marking copies
-        Paragraph::new(self.visible_lines(panel.scroll as usize, area.height as usize))
+        Paragraph::new(self.visible_lines(panel.top_line() as usize, area.height as usize))
     }
 
     fn source_lines(&self, top: usize, count: usize) -> Vec<String> {
@@ -250,6 +250,10 @@ impl TextContent<'_> {
                 .collect::<Vec<_>>(),
         )
     }
+}
+
+fn details_block() -> Block<'static> {
+    panel_block().padding(Padding::horizontal(1))
 }
 
 impl<'a, Content> DetailsPanelRenderContext<'a, Content>
@@ -283,12 +287,16 @@ where
     }
 
     pub fn draw(&mut self, f: &mut ratatui::prelude::Frame<'_>, area: ratatui::prelude::Rect) {
-        // Remember last rendered rect for mouse event handling
-        self.panel.panel_rect = area;
+        // Mouse marks refer to cells in the last frame, not to content
+        // that might have moved when the geometry changes.
+        if self.panel.panel_rect != area {
+            self.panel.panel_rect = area;
+            self.panel.clear_mark();
+        }
         self.panel.fade();
 
         // Define border block
-        let mut border = panel_block().padding(Padding::horizontal(1));
+        let mut border = details_block();
         // Apply title if provided
         if let Some(title) = &self.title {
             border = border.title_top(title.clone());
@@ -317,12 +325,13 @@ where
         // render content and border
         f.render_widget(paragraph, area);
 
+        let top_line = self.panel.top_line();
         // render scrollbar on top of border
         if self.panel.lines > paragraph_area.height {
             let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
 
             let mut scrollbar_state =
-                ScrollbarState::new(self.panel.lines.into()).position(self.panel.scroll.into());
+                ScrollbarState::new(self.panel.lines.into()).position(top_line.into());
 
             f.render_stateful_widget(
                 scrollbar,
@@ -336,7 +345,7 @@ where
 
         let source = self
             .content
-            .source_lines(self.panel.scroll as usize, paragraph_area.height as usize);
+            .source_lines(top_line as usize, paragraph_area.height as usize);
         self.panel.paint_selection(f.buffer_mut(), source);
     }
 }
@@ -755,10 +764,19 @@ impl DetailsPanel {
         DetailsPanelRenderContext::new(self, content.into())
     }
 
-    /// Return number of columns available for content at last call to render.
-    /// Will return 0 if render has not been called.
+    /// Number of columns available for content when drawn in `area`.
+    pub fn columns_at(area: Rect) -> u16 {
+        Self::content_columns(details_block().inner(area))
+    }
+
+    /// Number of columns available for content at the last draw, or zero
+    /// when there was no room for content or the panel has yet to draw.
     pub fn columns(&self) -> u16 {
-        self.content_rect.width
+        Self::content_columns(self.content_rect)
+    }
+
+    fn content_columns(area: Rect) -> u16 {
+        if area.is_empty() { 0 } else { area.width }
     }
 
     /// Return number of rows available for content at last call to render.
@@ -767,25 +785,32 @@ impl DetailsPanel {
         self.content_rect.height
     }
 
-    /// Scroll to a line, at most until the end of the content reaches the
-    /// bottom of the panel
+    /// Move the scroll anchor to a line the current panel can show.
     pub fn scroll_to(&mut self, line_no: u16) {
+        self.clear_mark();
+        self.scroll = line_no.min(self.last_top_line());
+    }
+
+    fn last_top_line(&self) -> u16 {
         // Wrapped content takes more rows than it has lines, and we do not
-        // know how many, so we can only keep its last line in view
+        // know how many, so we can only keep its last line in view.
         let keep_visible = if self.wrap { 1 } else { self.rows() };
-        self.scroll = line_no.min(self.lines.saturating_sub(keep_visible))
+        self.lines.saturating_sub(keep_visible)
     }
 
-    /// Pull the scroll position back into content that has shrunk
-    fn clamp_scroll(&mut self) {
-        self.scroll_to(self.scroll);
+    /// Where the current drawing must start. Clamping the display does not
+    /// move the anchor: the next rendering may be able to show it again.
+    fn top_line(&self) -> u16 {
+        self.scroll.min(self.last_top_line())
     }
 
-    pub fn scroll(&mut self, scroll: isize) {
-        // What was marked is gone from where it was marked.
+    fn scroll(&mut self, scroll: isize) {
+        self.scroll_to(self.top_line().saturating_add_signed(scroll as i16));
+    }
+
+    fn clear_mark(&mut self) {
         self.selection = None;
         self.marked = None;
-        self.scroll_to(self.scroll.saturating_add_signed(scroll as i16))
     }
 
     pub fn handle_event(&mut self, event: DetailsPanelEvent) {
@@ -801,8 +826,7 @@ impl DetailsPanel {
             DetailsPanelEvent::ToggleWrap => {
                 // Every row comes to show something else, so the marked
                 // cells no longer stand for what was marked
-                self.selection = None;
-                self.marked = None;
+                self.clear_mark();
                 self.wrap = !self.wrap;
             }
             DetailsPanelEvent::ToggleDiffFormat | DetailsPanelEvent::Unbound => {}
@@ -954,7 +978,7 @@ mod tests {
         }
         let mut buffer = Buffer::empty(AREA);
         paragraph.render(AREA, &mut buffer);
-        let source = content.source_lines(panel.scroll as usize, AREA.height as usize);
+        let source = content.source_lines(panel.top_line() as usize, AREA.height as usize);
         panel.paint_selection(&mut buffer, source);
 
         (panel, buffer)
@@ -974,7 +998,7 @@ mod tests {
             .wrap(Wrap { trim: false });
         let mut buffer = Buffer::empty(AREA);
         paragraph.render(AREA, &mut buffer);
-        let source = content.source_lines(panel.scroll as usize, AREA.height as usize);
+        let source = content.source_lines(panel.top_line() as usize, AREA.height as usize);
         panel.paint_selection(&mut buffer, source);
 
         panel
@@ -1357,13 +1381,30 @@ mod tests {
     }
 
     #[test]
-    fn shrinking_content_pulls_the_scroll_position_back() {
+    fn shrinking_content_clamps_the_visible_line_without_losing_the_anchor() {
         let mut panel = panel_showing(100);
         panel.scroll_to(90);
 
         render(&mut panel, &LargeString::new("a\nb\nc\n".to_owned()));
+        assert_eq!(panel.top_line(), 0);
+        assert_eq!(panel.scroll, 90);
 
-        assert_eq!(panel.scroll, 0);
+        render(&mut panel, &LargeString::new("a\n".repeat(100)));
+        assert_eq!(panel.top_line(), 90);
+    }
+
+    #[test]
+    fn scrolling_while_clamped_moves_from_the_visible_line() {
+        let mut panel = panel_showing(100);
+        panel.scroll_to(90);
+
+        render(&mut panel, &LargeString::new("a\n".repeat(20)));
+        assert_eq!(panel.top_line(), 10);
+
+        panel.scroll(-1);
+        assert_eq!(panel.top_line(), 9);
+        render(&mut panel, &LargeString::new("a\n".repeat(100)));
+        assert_eq!(panel.top_line(), 9);
     }
 
     #[test]

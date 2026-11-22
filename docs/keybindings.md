@@ -118,6 +118,17 @@ toggle-diff-format = "w"
 toggle-wrap = "shift+w"
 ```
 
+### Fullscreen diff
+
+In the Log and Files tabs, this hides or restores the list without
+changing the split. Keyboard navigation still changes the selected item;
+the mouse wheel scrolls the diff throughout the tab while the list is hidden.
+
+```toml
+[blazingjj.keybinds.diff-view]
+toggle-fullscreen = "="
+```
+
 ### Log tab
 
 `use-marks` is a prefix: the operation that follows it acts on the marked

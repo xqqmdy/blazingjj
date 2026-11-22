@@ -11,7 +11,7 @@ Built in Rust with Ratatui. Interacts with `jj` CLI.
 ## Features
 
 - Log
-  - Scroll through the jj log and view change details in side panel
+  - Scroll through the jj log and view change details
   - Create new changes from selected change with `n`, as its child or spliced
     in before or after it
   - Mark several changes with `Space` to make them the parents of a new change
@@ -57,6 +57,8 @@ Built in Rust with Ratatui. Interacts with `jj` CLI.
   - Yank an operation's id to the system clipboard with `Y`
 - Details panel: toggle between color words and git diff with `w`, wrapping
   with `W`
+  - Toggle the full diff body with `=` in Files or Log, then press `=` again
+    to restore the split. List navigation and diff scrolling still work.
   - Render the git diff with [delta](https://github.com/dandavison/delta) by
     toggling on to it, for as long as delta is installed; it is run in the
     colors the app draws a diff in

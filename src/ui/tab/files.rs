@@ -29,6 +29,7 @@ use crate::event::Mouse;
 use crate::keybinds::Binding;
 use crate::keybinds::DetailsPanelEvent;
 use crate::keybinds::DetailsPanelKeybinds;
+use crate::keybinds::DiffViewKeybinds;
 use crate::keybinds::FilesTabEvent;
 use crate::keybinds::FilesTabKeybinds;
 use crate::selection::Selection;
@@ -72,6 +73,7 @@ pub struct FilesTab {
 
     keybinds: FilesTabKeybinds,
     details_keybinds: DetailsPanelKeybinds,
+    diff_view_keybinds: DiffViewKeybinds,
     pane_divider: PaneDivider,
 
     stale: bool,
@@ -171,6 +173,7 @@ impl FilesTab {
 
             keybinds,
             details_keybinds,
+            diff_view_keybinds: DiffViewKeybinds::new(),
             pane_divider,
 
             stale: true,
@@ -329,6 +332,7 @@ impl Tab for FilesTab {
         self.diff_panel.config_changed();
         self.keybinds = FilesTabKeybinds::new();
         self.details_keybinds = DetailsPanelKeybinds::new();
+        self.diff_view_keybinds = DiffViewKeybinds::new();
     }
 
     fn toggle_layout(&mut self) {
@@ -354,10 +358,13 @@ impl Tab for FilesTab {
     }
 
     fn open_context_menu(&mut self) -> Result<Option<AppAction>> {
-        Ok(self.context_menu(
+        let anchor = if self.pane_divider.main_visible() {
             self.get_current_file_index()
-                .and_then(|index| self.files_pane.item_anchor(index, 1)),
-        ))
+                .and_then(|index| self.files_pane.item_anchor(index, 1))
+        } else {
+            None
+        };
+        Ok(self.context_menu(anchor))
     }
 
     /// The tab is about the file, which is only shown at the change it
@@ -376,7 +383,11 @@ impl Tab for FilesTab {
     }
 
     fn details_panel_bindings(&self) -> Vec<Binding> {
-        self.details_keybinds.bindings()
+        self.details_keybinds
+            .bindings()
+            .into_iter()
+            .chain(self.diff_view_keybinds.bindings())
+            .collect()
     }
 }
 
@@ -405,8 +416,7 @@ impl Component for FilesTab {
     ) -> Result<()> {
         let chunks = self.pane_divider.split(area);
 
-        // Draw files
-        {
+        if self.pane_divider.main_visible() {
             let current_file_index = self.get_current_file_index();
 
             let mut lines: Vec<Line> = match self.files_output.as_ref() {
@@ -503,6 +513,11 @@ impl Component for FilesTab {
                 }
             }
 
+            if self.diff_view_keybinds.toggles_fullscreen(key) {
+                self.pane_divider.toggle_details_fullscreen();
+                return Ok(ComponentInputResult::Handled);
+            }
+
             return match self.keybinds.match_event(key) {
                 // Not the tab's to act on, so whoever else wants the key
                 // is welcome to it.
@@ -518,7 +533,12 @@ impl Component for FilesTab {
         if self.pane_divider.handle_mouse(mouse) {
             return Ok(ComponentInputResult::Handled);
         }
-        match route_mouse(mouse, &mut [&mut self.files_pane, &mut self.diff_panel]) {
+        let input = if self.pane_divider.main_visible() {
+            route_mouse(mouse, &mut [&mut self.files_pane, &mut self.diff_panel])
+        } else {
+            route_mouse(mouse, &mut [&mut self.diff_panel])
+        };
+        match input {
             MouseInput::Scroll(delta) => self.scroll_files(delta),
             MouseInput::Select(index) => {
                 if let Ok(files) = self.files_output.as_ref()
@@ -550,10 +570,17 @@ impl Component for FilesTab {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::crossterm::event::KeyCode;
+    use ratatui::crossterm::event::KeyEvent;
+    use ratatui::crossterm::event::KeyModifiers;
+    use ratatui::crossterm::event::MouseButton;
+    use ratatui::crossterm::event::MouseEventKind;
+
     use super::*;
     use crate::commander::files::DiffType;
     use crate::commander::ids::CommitId;
     use crate::env::set_test_env;
+    use crate::ui::utils::drawn;
 
     fn head(change_id: &str, commit_id: &str) -> Head {
         Head {
@@ -653,6 +680,83 @@ mod tests {
         let (sender, _receiver) = std::sync::mpsc::channel();
 
         FilesTab::new(&head("change", "commit"), BackgroundTasks::new(sender))
+    }
+
+    #[test]
+    fn fullscreen_keeps_file_selection_and_routes_mouse_to_the_diff() -> Result<()> {
+        let mut tab = tab();
+        let first = file("a.txt");
+        let second = file("b.txt");
+        tab.files_output = Ok(vec![first.clone(), second.clone()]);
+        tab.file = Some(first.clone());
+        for (file, name) in [(first.clone(), "alpha"), (second.clone(), "bravo")] {
+            let key = FileDiffKey::new((tab.head.clone(), file), get_env().jj_config.diff_format());
+            let output = (1..=80)
+                .map(|row| format!("{name} row {row:02}\n"))
+                .collect();
+            tab.diff_panel
+                .task_done(OutputRequest::new(key, 0), Ok(output));
+        }
+        tab.show_diff();
+        let split = drawn(&mut tab, 100, 20);
+        assert!(split[0].contains("Files for"));
+        assert!(split[1].contains("alpha row 01"));
+
+        let scroll = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        tab.input(Event::Key(scroll))?;
+        let fullscreen = Event::Key(KeyCode::Char('=').into());
+        tab.input(fullscreen.clone())?;
+        let full = drawn(&mut tab, 100, 20);
+        assert!(full[0].starts_with("╭ Diff"));
+        assert!(full[1].contains("alpha row 02"));
+
+        let wheel = Mouse::new(MouseEventKind::ScrollDown, Position::new(3, 2), 0);
+        tab.input_mouse(wheel)?;
+        let scrolled = drawn(&mut tab, 100, 20);
+        assert!(scrolled[1].contains("alpha row 05"));
+        assert_eq!(tab.file.as_ref(), Some(&first));
+
+        let press = Mouse::new(
+            MouseEventKind::Down(MouseButton::Left),
+            Position::new(2, 1),
+            1,
+        );
+        let drag = Mouse::new(
+            MouseEventKind::Drag(MouseButton::Left),
+            Position::new(6, 1),
+            1,
+        );
+        let release = Mouse::new(
+            MouseEventKind::Up(MouseButton::Left),
+            Position::new(6, 1),
+            1,
+        );
+        tab.input_mouse(press)?;
+        tab.input_mouse(drag)?;
+        assert!(matches!(
+            tab.input_mouse(release)?,
+            ComponentInputResult::HandledAction(AppAction::Run(Command::Copy(text))) if text == "alpha"
+        ));
+
+        tab.input(fullscreen.clone())?;
+        let restored = drawn(&mut tab, 100, 20);
+        assert!(restored[0].contains("Files for"));
+        assert!(restored[1].contains("alpha row 05"));
+
+        tab.input(fullscreen.clone())?;
+        let move_down = Event::Key(KeyCode::Char('j').into());
+        assert!(matches!(
+            tab.input(move_down)?,
+            ComponentInputResult::NotHandled
+        ));
+        tab.scroll_main_panel(Scroll::Down)?;
+        let next = drawn(&mut tab, 100, 20);
+        assert!(next[1].contains("bravo row 01"));
+        assert_eq!(tab.file.as_ref(), Some(&second));
+        assert!(tab.details_panel_bindings().into_iter().any(|binding| {
+            binding.description == "toggle fullscreen diff" && binding.keys_text() == "="
+        }));
+        Ok(())
     }
 
     #[test]

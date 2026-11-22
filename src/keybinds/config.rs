@@ -32,6 +32,7 @@ pub struct KeybindsConfig {
     pub keybindings_tab: Option<KeybindingsTabKeybindsConfig>,
     pub styles_tab: Option<StylesTabKeybindsConfig>,
     pub details_panel: Option<DetailsPanelKeybindsConfig>,
+    pub diff_view: Option<DiffViewKeybindsConfig>,
     pub popup: Option<PopupKeybindsConfig>,
     pub text_popup: Option<TextPopupKeybindsConfig>,
     pub confirm_popup: Option<ConfirmPopupKeybindsConfig>,
@@ -80,6 +81,12 @@ pub struct DetailsPanelKeybindsConfig {
 
     pub toggle_wrap: Option<Keybind>,
     pub toggle_diff_format: Option<Keybind>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct DiffViewKeybindsConfig {
+    pub toggle_fullscreen: Option<Keybind>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

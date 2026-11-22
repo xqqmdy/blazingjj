@@ -16,6 +16,7 @@ pub use confirm_popup::ConfirmPopupEvent;
 pub use confirm_popup::ConfirmPopupKeybinds;
 pub use details_panel::DetailsPanelEvent;
 pub use details_panel::DetailsPanelKeybinds;
+pub use diff_view::DiffViewKeybinds;
 pub use evolog_tab::EvologTabEvent;
 pub use evolog_tab::EvologTabKeybinds;
 pub use files_tab::FilesTabEvent;
@@ -47,6 +48,7 @@ mod bookmarks_tab;
 mod config;
 mod confirm_popup;
 mod details_panel;
+mod diff_view;
 mod evolog_tab;
 mod files_tab;
 mod global;
@@ -127,6 +129,7 @@ pub enum Context {
     KeybindingsTab,
     StylesTab,
     DetailsPanel,
+    DiffView,
     Popup,
     TextPopup,
     ConfirmPopup,
@@ -136,7 +139,7 @@ pub enum Context {
 
 impl Context {
     /// Every context, in the order the keybindings are listed in
-    pub const ORDER: [Self; 15] = [
+    pub const ORDER: [Self; 16] = [
         Self::Global,
         Self::LogTab,
         Self::FilesTab,
@@ -147,6 +150,7 @@ impl Context {
         Self::KeybindingsTab,
         Self::StylesTab,
         Self::DetailsPanel,
+        Self::DiffView,
         Self::Popup,
         Self::TextPopup,
         Self::ConfirmPopup,
@@ -166,6 +170,7 @@ impl Context {
             Self::KeybindingsTab => "Keybindings tab",
             Self::StylesTab => "Styles tab",
             Self::DetailsPanel => "Details panel",
+            Self::DiffView => "Log and Files details",
             Self::Popup => "Popups",
             Self::TextPopup => "Popups holding a text field",
             Self::ConfirmPopup => "Confirmation popup",
@@ -189,6 +194,7 @@ impl Context {
             Self::KeybindingsTab => Some("keybindings-tab"),
             Self::StylesTab => Some("styles-tab"),
             Self::DetailsPanel => Some("details-panel"),
+            Self::DiffView => Some("diff-view"),
             Self::Popup => Some("popup"),
             Self::TextPopup => Some("text-popup"),
             Self::ConfirmPopup => Some("confirm-popup"),
@@ -211,15 +217,16 @@ impl Context {
     fn beside(self) -> &'static [Self] {
         /// What is live with the details panel: the keys that hold
         /// everywhere and those of the tabs that have one.
-        const BESIDE_DETAILS_PANEL: [Context; 6] = [
+        const BESIDE_DETAILS_PANEL: [Context; 7] = [
             Context::Global,
             Context::LogTab,
             Context::FilesTab,
             Context::BookmarksTab,
             Context::EvologTab,
             Context::OpLogTab,
+            Context::DiffView,
         ];
-        const IN_A_TAB: [Context; 8] = [
+        const IN_A_TAB: [Context; 9] = [
             Context::LogTab,
             Context::FilesTab,
             Context::BookmarksTab,
@@ -228,6 +235,7 @@ impl Context {
             Context::SettingsTab,
             Context::KeybindingsTab,
             Context::DetailsPanel,
+            Context::DiffView,
         ];
         const IN_A_POPUP: [Context; 4] = [
             Context::Popup,
@@ -241,11 +249,16 @@ impl Context {
             // whichever tab is showing and those of its details panel.
             Self::Global => &IN_A_TAB,
             Self::DetailsPanel => &BESIDE_DETAILS_PANEL,
-            Self::LogTab
-            | Self::FilesTab
-            | Self::BookmarksTab
-            | Self::EvologTab
-            | Self::OpLogTab => &[Self::Global, Self::DetailsPanel],
+            Self::DiffView => &[
+                Self::Global,
+                Self::DetailsPanel,
+                Self::LogTab,
+                Self::FilesTab,
+            ],
+            Self::LogTab | Self::FilesTab => &[Self::Global, Self::DetailsPanel, Self::DiffView],
+            Self::BookmarksTab | Self::EvologTab | Self::OpLogTab => {
+                &[Self::Global, Self::DetailsPanel]
+            }
             // The tabs about the app have no details panel beside them.
             Self::SettingsTab | Self::KeybindingsTab | Self::StylesTab => &[Self::Global],
             Self::Popup => &IN_A_POPUP,
@@ -272,6 +285,7 @@ impl Context {
             Self::KeybindingsTab => KeybindingsTabKeybinds::from_config(config).bindings(),
             Self::StylesTab => StylesTabKeybinds::from_config(config).bindings(),
             Self::DetailsPanel => DetailsPanelKeybinds::from_config(config).bindings(),
+            Self::DiffView => DiffViewKeybinds::from_config(config).bindings(),
             Self::Popup => PopupKeybinds::dialog_from_config(config).bindings(),
             Self::TextPopup => PopupKeybinds::text_from_config(config).text_bindings(),
             Self::ConfirmPopup => ConfirmPopupKeybinds::from_config(config).bindings(),

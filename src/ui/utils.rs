@@ -40,13 +40,14 @@ pub struct PaneDivider {
     /// Where the divider was put, as the cells the first pane took of
     /// the cells there were for both.
     placed: Option<(u16, u16)>,
+    details_fullscreen: bool,
     dragging: bool,
     rects: [Rect; 2],
 }
 
 impl PaneDivider {
-    /// Split `area` into two panes at the current divider position and remember
-    /// the resulting rects for hit-testing in `handle_mouse`.
+    /// Place the panes at the divider, or give the details pane all of
+    /// `area`. Remember the resulting rects for mouse input.
     pub fn split(&mut self, area: Rect) -> [Rect; 2] {
         let config = &get_env().jj_config;
         let configured = (
@@ -64,6 +65,10 @@ impl PaneDivider {
         {
             self.turned_to = None;
             self.placed = None;
+        }
+        if self.details_fullscreen {
+            self.rects = [Rect::ZERO, area];
+            return self.rects;
         }
         let (_, percent, preserve_ratio) = configured;
 
@@ -106,8 +111,24 @@ impl PaneDivider {
         size.min(total)
     }
 
+    /// Whether the main pane is drawn and can be offered mouse input.
+    pub fn main_visible(&self) -> bool {
+        !self.rects[0].is_empty()
+    }
+
+    /// Hide or restore the main pane, leaving the divider where it was.
+    pub fn toggle_details_fullscreen(&mut self) {
+        self.details_fullscreen = !self.details_fullscreen;
+        // The old divider and main pane do not describe the next frame.
+        self.dragging = false;
+        self.rects = [Rect::ZERO; 2];
+    }
+
     /// Handle a mouse event. Returns true if the event was consumed.
     pub fn handle_mouse(&mut self, mouse: Mouse) -> bool {
+        if self.details_fullscreen {
+            return false;
+        }
         let position = mouse.position();
         let layout = self.layout();
         match mouse.kind() {
@@ -583,6 +604,48 @@ mod tests {
 
         let [main, _] = divider.split(Rect::new(0, 0, 60, 10));
         assert_eq!(main.width, 30);
+    }
+
+    #[test]
+    fn fullscreen_keeps_the_dragged_split_and_cancels_its_mouse_capture() {
+        set_test_env();
+        let area = Rect::new(3, 5, 100, 40);
+        let resized = Rect::new(3, 5, 120, 60);
+
+        for layout in [JJLayout::Horizontal, JJLayout::Vertical] {
+            let mut divider = PaneDivider {
+                turned_to: Some(layout),
+                ..PaneDivider::default()
+            };
+            let [_, details] = divider.split(area);
+            let press = Mouse::new(
+                MouseEventKind::Down(MouseButton::Left),
+                Position::new(details.left(), details.top()),
+                1,
+            );
+            let drag = Mouse::new(
+                MouseEventKind::Drag(MouseButton::Left),
+                Position::new(area.x + 25, area.y + 10),
+                1,
+            );
+            assert!(divider.handle_mouse(press));
+            assert!(divider.handle_mouse(drag));
+            let split = divider.split(area);
+            let resized_split = divider.split(resized);
+
+            divider.toggle_details_fullscreen();
+            assert!(!divider.main_visible());
+            assert!(!divider.handle_mouse(drag));
+            assert_eq!(divider.split(resized), [Rect::ZERO, resized]);
+            assert!(!divider.handle_mouse(press));
+
+            divider.toggle_details_fullscreen();
+            assert!(!divider.main_visible());
+            assert!(!divider.handle_mouse(drag));
+            assert_eq!(divider.split(resized), resized_split);
+            assert_eq!(divider.split(area), split);
+            assert!(divider.main_visible());
+        }
     }
 
     /// An area too small for the pane does not cut it down to what fits:

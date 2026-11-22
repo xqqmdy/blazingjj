@@ -27,6 +27,7 @@ use crate::event::Mouse;
 use crate::keybinds::Binding;
 use crate::keybinds::DetailsPanelEvent;
 use crate::keybinds::DetailsPanelKeybinds;
+use crate::keybinds::DiffViewKeybinds;
 use crate::keybinds::LogTabEvent;
 use crate::keybinds::LogTabKeybinds;
 use crate::keybinds::PopupEvent;
@@ -81,6 +82,7 @@ pub struct LogTab<'a> {
     pane_divider: PaneDivider,
     keybinds: LogTabKeybinds,
     details_keybinds: DetailsPanelKeybinds,
+    diff_view_keybinds: DiffViewKeybinds,
     revset_keybinds: PopupKeybinds,
 
     stale: bool,
@@ -127,6 +129,7 @@ impl<'a> LogTab<'a> {
             pane_divider,
             keybinds,
             details_keybinds,
+            diff_view_keybinds: DiffViewKeybinds::new(),
             revset_keybinds: PopupKeybinds::text(),
 
             stale: true,
@@ -201,6 +204,14 @@ impl<'a> LogTab<'a> {
         self.head = self.log_panel.selected.clone();
         let title = format!(" Details for {} ", self.head.change_id);
         self.head_panel.show(Some(self.head.clone()), title);
+    }
+
+    fn selected_position(&self) -> Option<Position> {
+        if self.pane_divider.main_visible() {
+            self.log_panel.selected_position()
+        } else {
+            None
+        }
     }
 }
 
@@ -325,6 +336,12 @@ impl<'a> LogTab<'a> {
             }
         }
 
+        if self.diff_view_keybinds.toggles_fullscreen(key) {
+            self.pane_divider.toggle_details_fullscreen();
+            self.marks_taken();
+            return Ok(ComponentInputResult::Handled);
+        }
+
         match self.keybinds.match_event(key) {
             // Whoever else wants the key is welcome to it, and to the
             // marks with it: the context menu and the command popup are
@@ -437,7 +454,7 @@ impl<'a> LogTab<'a> {
             }
             LogTabEvent::PushMenu => {
                 return Ok(Some(AppAction::SetPopup(Box::new(push_menu(
-                    self.log_panel.selected_position(),
+                    self.selected_position(),
                     &self.head,
                 )))));
             }
@@ -483,6 +500,7 @@ impl Tab for LogTab<'_> {
         self.keybinds = LogTabKeybinds::new();
         self.revset_keybinds = PopupKeybinds::text();
         self.details_keybinds = DetailsPanelKeybinds::new();
+        self.diff_view_keybinds = DiffViewKeybinds::new();
     }
 
     fn toggle_layout(&mut self) {
@@ -510,7 +528,7 @@ impl Tab for LogTab<'_> {
     }
 
     fn open_context_menu(&mut self) -> Result<Option<AppAction>> {
-        self.context_menu(self.log_panel.selected_position())
+        self.context_menu(self.selected_position())
     }
 
     fn selection(&self) -> Selection {
@@ -524,7 +542,11 @@ impl Tab for LogTab<'_> {
     }
 
     fn details_panel_bindings(&self) -> Vec<Binding> {
-        self.details_keybinds.bindings()
+        self.details_keybinds
+            .bindings()
+            .into_iter()
+            .chain(self.diff_view_keybinds.bindings())
+            .collect()
     }
 }
 
@@ -553,8 +575,9 @@ impl Component for LogTab<'_> {
     ) -> Result<()> {
         let chunks = self.pane_divider.split(area);
 
-        // Draw log
-        self.log_panel.draw(f, chunks[0])?;
+        if self.pane_divider.main_visible() {
+            self.log_panel.draw(f, chunks[0])?;
+        }
 
         // Draw change details
         self.head_panel.draw(f, chunks[1]);
@@ -637,9 +660,14 @@ impl Component for LogTab<'_> {
         if self.pane_divider.handle_mouse(mouse) {
             return Ok(ComponentInputResult::Handled);
         }
+        let input = if self.pane_divider.main_visible() {
+            route_mouse(mouse, &mut [&mut self.log_panel, &mut self.head_panel])
+        } else {
+            route_mouse(mouse, &mut [&mut self.head_panel])
+        };
         // Acting on a change with the mouse gives the marks up the way a
         // key does; the menu is handed them as it is built.
-        match route_mouse(mouse, &mut [&mut self.log_panel, &mut self.head_panel]) {
+        match input {
             MouseInput::Scroll(delta) => {
                 self.log_panel.scroll_relative(delta);
                 self.marks_taken();
@@ -669,7 +697,7 @@ impl Component for LogTab<'_> {
                 self.marks_taken();
                 return Ok(copy_marked(text));
             }
-            MouseInput::Handled => {}
+            MouseInput::Handled => return Ok(ComponentInputResult::Handled),
             MouseInput::NotHandled => return Ok(ComponentInputResult::NotHandled),
         }
         self.sync_head_output();
@@ -680,10 +708,13 @@ impl Component for LogTab<'_> {
 #[cfg(test)]
 mod tests {
     use ratatui::crossterm::event::KeyCode;
+    use ratatui::crossterm::event::MouseEventKind;
 
     use super::*;
     use crate::commander::ids::ChangeId;
+    use crate::commander::log::LogOutput;
     use crate::env::set_test_env;
+    use crate::ui::utils::drawn;
 
     fn tab() -> LogTab<'static> {
         set_test_env();
@@ -734,6 +765,61 @@ mod tests {
         tab.marks_taken();
         assert!(tab.marked().is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn fullscreen_details_hide_the_log_without_taking_over_its_keys() -> Result<()> {
+        let mut tab = tab();
+        let selected = tab.head.clone();
+        let other = Head {
+            change_id: ChangeId("other".to_owned()),
+            commit_id: CommitId("abcdef12".to_owned()),
+            ..selected.clone()
+        };
+        tab.log_panel.show(
+            Ok(LogOutput {
+                graph: "first change\nsecond change".to_owned(),
+                graph_items: vec![Some(selected.clone()), Some(other.clone())],
+                items: vec![selected.clone(), other],
+            }),
+            " Log for test ".to_owned(),
+        );
+        let split = drawn(&mut tab, 100, 30);
+        assert!(split[0].contains("Log for test"));
+        assert!(tab.selected_position().is_some());
+
+        let fullscreen = Event::Key(KeyCode::Char('=').into());
+        tab.input(fullscreen.clone())?;
+        let full = drawn(&mut tab, 100, 30);
+        assert!(!full[0].contains("Log for test"));
+        assert_eq!(full[0].chars().filter(|c| *c == '╭').count(), 1);
+        assert_eq!(tab.selected_position(), None);
+
+        let wheel = Mouse::new(MouseEventKind::ScrollDown, Position::new(3, 2), 0);
+        assert!(matches!(
+            tab.input_mouse(wheel)?,
+            ComponentInputResult::Handled
+        ));
+        assert_eq!(tab.log_panel.selected, selected);
+        let plus = KeyEvent::from(KeyCode::Char('+'));
+        assert_eq!(
+            tab.keybinds.match_event(plus),
+            LogTabEvent::Goto(Relation::Child)
+        );
+        assert!(!tab.diff_view_keybinds.toggles_fullscreen(plus));
+
+        tab.input(Event::Key(KeyCode::Char('r').into()))?;
+        tab.input(fullscreen.clone())?;
+        let editor = drawn(&mut tab, 100, 30);
+        assert!(editor.iter().any(|row| row.contains("Revset")));
+        assert_eq!(tab.log_revset_textarea.as_ref().unwrap().lines(), ["="]);
+        tab.input(Event::Key(KeyCode::Esc.into()))?;
+        assert_eq!(drawn(&mut tab, 100, 30), full);
+
+        tab.input(fullscreen)?;
+        assert_eq!(drawn(&mut tab, 100, 30), split);
+        assert_eq!(tab.head, selected);
         Ok(())
     }
 
