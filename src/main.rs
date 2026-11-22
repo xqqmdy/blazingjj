@@ -44,6 +44,7 @@ mod selection;
 mod settings;
 mod theme;
 mod ui;
+mod wide_cells;
 use crate::app::App;
 use crate::app::Handled;
 use crate::commander::Commander;
@@ -54,6 +55,7 @@ use crate::env::set_env;
 use crate::interrupt::catch_interrupts;
 use crate::interrupt::watch_for_interrupts;
 use crate::ui::Interactive;
+use crate::wide_cells::mark_wide_continuations;
 
 /// Command line arguments
 #[derive(Parser, Debug)]
@@ -235,6 +237,7 @@ fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         if changed || !quiet {
             terminal.draw(|f| {
                 let _ = app.draw(f, f.area());
+                mark_wide_continuations(f.buffer_mut());
             })?;
         }
 

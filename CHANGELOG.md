@@ -328,6 +328,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Repaint cells that wide characters no longer cover to prevent stray colors
+  and shifted borders in terminals such as Neovim's.
 - A terminal resize or diff expansion requests a new rendering at the panel's
   current inner width without waiting for a keypress or repository poll.
 - A stale working copy no longer makes the app fail to start: it asks whether
