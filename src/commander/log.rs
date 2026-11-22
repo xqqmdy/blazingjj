@@ -393,6 +393,7 @@ impl Commander {
         &self,
         commit_id: &CommitId,
         diff_format: &DiffFormat,
+        context_lines: Option<usize>,
         cancel: &CancelToken,
     ) -> Result<String, CommandError> {
         let run = |command: JjCommand| {
@@ -409,13 +410,17 @@ impl Commander {
         let show_with_stat = vec!["show", revision, "--stat"];
         let paged = diff_format.pager().is_some();
         if !paged && !matches!(diff_format, DiffFormat::DiffTool(None)) {
-            return run(self.jj_diff(show_with_stat, diff_format));
+            return run(self
+                .jj_diff(show_with_stat, diff_format)
+                .diff_context(context_lines));
         }
 
         // A stat on its own suppresses jj's default patch. Pagers also only
         // need the Git patch, so keep the stat outside their input.
         let mut output = run(self.jj(show_with_stat))?;
-        let patch = run(self.jj_diff(vec!["show", revision, "--template", "''"], diff_format))?;
+        let patch = run(self
+            .jj_diff(vec!["show", revision, "--template", "''"], diff_format)
+            .diff_context(context_lines))?;
         if paged || !output.ends_with(without_leading_styles(&patch)) {
             output.push_str(&patch);
         }
@@ -701,6 +706,7 @@ mod tests {
             let show = repo.commander.run_jj_commit_show_with_stat(
                 &commit_id,
                 &format,
+                None,
                 &CancelToken::new(),
             )?;
             let (before_patch, _) = show.split_once(patch).expect("the selected patch is shown");
@@ -717,6 +723,66 @@ mod tests {
     }
 
     #[test]
+    fn changing_context_affects_the_patch_but_not_the_stat() -> Result<()> {
+        let repo = TestRepo::new()?;
+        let commander = &repo.commander;
+        let path = repo.directory.path().join("notes.txt");
+        let document = |changed| {
+            format!(
+                "before 1\nbefore 2\nbefore 3\nouter before\ninner before\n{changed}\ninner after\nouter after\nafter 1\nafter 2\nafter 3\n"
+            )
+        };
+        fs::write(&path, document("old text"))?;
+        commander.jj(["new"]).run_void()?;
+        fs::write(&path, document("new text"))?;
+        let head = commander.get_current_head()?;
+        let file = commander.get_files(&head)?.remove(0);
+        let cancel = CancelToken::new();
+
+        for format in [
+            DiffFormat::Git,
+            DiffFormat::ColorWords,
+            DiffFormat::Pager(pager(r#"["sed", "s/^/paged: /"]"#)),
+        ] {
+            for context in [0, 1] {
+                let show = commander.run_jj_commit_show_with_stat(
+                    &head.commit_id,
+                    &format,
+                    Some(context),
+                    &cancel,
+                )?;
+                assert!(
+                    show.contains("1 file changed, 1 insertion(+), 1 deletion(-)"),
+                    "{show}"
+                );
+                let diff = commander
+                    .build_file_diff(&head, &file, &format, true)
+                    .unwrap()
+                    .diff_context(Some(context))
+                    .run()?;
+                assert!(!diff.contains("file changed"), "{diff}");
+
+                for output in [&show, &diff] {
+                    // A hunk header may quote an unchanged line outside its context.
+                    let contains_context = |needle| {
+                        output.lines().any(|line| {
+                            let line = line.trim_start_matches("paged: ").trim_start();
+                            !line.starts_with("@@")
+                                && !line.starts_with("...")
+                                && line.contains(needle)
+                        })
+                    };
+                    assert!(output.contains("new text"), "{output}");
+                    assert_eq!(contains_context("inner before"), context == 1, "{output}");
+                    assert_eq!(contains_context("inner after"), context == 1, "{output}");
+                    assert!(!contains_context("outer after"), "{output}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn commit_show_does_not_add_a_stat_to_an_explicit_short_format() -> Result<()> {
         let (repo, commit_id) = repo_with_two_changed_files()?;
         let short_tools = [":summary", ":stat", ":types", ":name-only"]
@@ -728,6 +794,7 @@ mod tests {
             let show = repo.commander.run_jj_commit_show_with_stat(
                 &commit_id,
                 &format,
+                None,
                 &CancelToken::new(),
             )?;
             assert_eq!(
@@ -758,8 +825,12 @@ mod tests {
             DiffFormat::DiffTool(Some("stat-probe".to_owned())),
             DiffFormat::DiffTool(None),
         ] {
-            let show =
-                commander.run_jj_commit_show_with_stat(&commit_id, &format, &CancelToken::new())?;
+            let show = commander.run_jj_commit_show_with_stat(
+                &commit_id,
+                &format,
+                None,
+                &CancelToken::new(),
+            )?;
             let (before_patch, tool) = show.split_once("TOOL:").expect("the diff tool ran");
             assert_eq!(tool, "52:52\n");
             assert!(before_patch.starts_with("Custom header\n"), "{show}");
@@ -788,6 +859,7 @@ mod tests {
         let show = commander.run_jj_commit_show_with_stat(
             &commit_id,
             &DiffFormat::DiffTool(None),
+            None,
             &CancelToken::new(),
         )?;
         let explicit_stat = commander
@@ -812,8 +884,12 @@ mod tests {
             DiffFormat::Pager(pager.clone()),
             DiffFormat::Delta(Box::new(pager)),
         ] {
-            let output =
-                commander.run_jj_commit_show_with_stat(&commit_id, &format, &CancelToken::new())?;
+            let output = commander.run_jj_commit_show_with_stat(
+                &commit_id,
+                &format,
+                None,
+                &CancelToken::new(),
+            )?;
             let (header, patch) = output.split_once("PAGER:52:52\n").expect("the pager ran");
             assert!(header.ends_with(&format!("{TWO_FILE_STAT}\n")), "{output}");
             assert_eq!(patch.lines().count(), 2, "{output}");
@@ -834,6 +910,7 @@ mod tests {
             repo.commander.run_jj_commit_show_with_stat(
                 &commit_id,
                 &DiffFormat::Git,
+                None,
                 &CancelToken::new(),
             )
         };

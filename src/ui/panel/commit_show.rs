@@ -2,6 +2,7 @@
  */
 
 use super::output_cache::OutputKey;
+use super::output_cache::OutputOptions;
 use super::output_cache::OutputRequest;
 use super::output_panel::OutputPanel;
 use crate::app::TabId;
@@ -71,15 +72,21 @@ impl OutputKey for CommitShowKey {
         }
     }
 
-    fn run(&self, width: usize, cancel: &CancelToken) -> TaskOutput {
+    fn run(&self, options: OutputOptions, cancel: &CancelToken) -> TaskOutput {
         let mut commander = new_commander();
-        commander.limit_width(width);
+        commander.limit_width(options.width);
         let commit_id = &self.subject.head().commit_id;
         if self.shows_inline_stat() {
-            return Ok(commander.run_jj_commit_show_with_stat(commit_id, &self.format, cancel)?);
+            return Ok(commander.run_jj_commit_show_with_stat(
+                commit_id,
+                &self.format,
+                options.context_lines,
+                cancel,
+            )?);
         }
         Ok(commander
             .build_jj_commit_show(commit_id, &self.format, true)
+            .diff_context(options.context_lines)
             .color()
             .run_cancellable(cancel)?)
     }
@@ -114,8 +121,7 @@ mod tests {
             assert!(!bookmark.shows_inline_stat());
             assert_eq!(log.render_width(MIN_SETTABLE_WIDTH - 1), 0);
             assert!(
-                OutputRequest::new(log.clone(), 48)
-                    .differs_only_in_width(&OutputRequest::new(log, 96))
+                OutputRequest::new(log.clone(), 48).conflicts_with(&OutputRequest::new(log, 96))
             );
             assert_eq!(
                 OutputRequest::new(bookmark.clone(), 48),

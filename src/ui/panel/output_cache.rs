@@ -22,8 +22,8 @@ use crate::env::DiffFormat;
 use crate::ui::utils::LargeString;
 use crate::ui::utils::tabs_to_spaces;
 
-/// One document of jj output, named by everything it depends on except
-/// the width it is rendered at.
+/// One document of jj output, independent of the width and number of
+/// context lines it is rendered at.
 pub trait OutputKey: Clone + Eq + Hash + Debug + Send + 'static {
     /// What a tab points its panel at. The format is the panel's own, so
     /// it makes the key out of both.
@@ -51,46 +51,63 @@ pub trait OutputKey: Clone + Eq + Hash + Debug + Send + 'static {
     /// no width at all for a format that does not depend on it.
     fn render_width(&self, panel_width: usize) -> usize;
 
-    /// Run the command that produces the output, rendered `width` wide.
-    /// Blocks until the command is done, so it belongs on a background
-    /// task.
-    fn run(&self, width: usize, cancel: &CancelToken) -> TaskOutput;
+    /// Produce the document on a background task, since running jj can block.
+    fn run(&self, options: OutputOptions, cancel: &CancelToken) -> TaskOutput;
 
     /// The slot `request` runs in on behalf of the panel in `owner`.
     fn slot(owner: TabId, request: OutputRequest<Self>) -> TaskSlot;
 }
 
-/// A command to run: the output to produce, and the width to produce it
-/// at. Two requests that differ only in a width neither format nor tool
-/// acts on are the same request.
+/// Parameters of a rendering, not part of the document's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OutputOptions {
+    pub width: usize,
+    /// None leaves the context to jj or the external diff tool.
+    pub context_lines: Option<usize>,
+}
+
+/// A command to run: the document to produce and how to render it.
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub struct OutputRequest<K> {
     key: K,
-    width: usize,
+    options: OutputOptions,
 }
 
 impl<K: OutputKey> OutputRequest<K> {
     /// A request for the details panel of the given width.
     pub fn new(key: K, panel_width: usize) -> Self {
         let width = key.render_width(panel_width);
-        Self { key, width }
+        Self {
+            key,
+            options: OutputOptions {
+                width,
+                context_lines: None,
+            },
+        }
+    }
+
+    pub fn with_context_lines(mut self, context_lines: Option<usize>) -> Self {
+        self.options.context_lines = context_lines;
+        self
     }
 
     pub fn key(&self) -> &K {
         &self.key
     }
 
-    /// Whether `other` asks for the same content as this request, rendered
-    /// at a width it does not want. Both fill the same cache entry, so only
-    /// one of them can be there.
-    pub fn differs_only_in_width(&self, other: &Self) -> bool {
-        self.key == other.key && self.width != other.width
+    pub fn context_lines(&self) -> Option<usize> {
+        self.options.context_lines
+    }
+
+    /// Different renderings of the same document compete for one cache entry.
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        self.key == other.key && self.options != other.options
     }
 
     /// Produce what this request asks for. Blocks until the command is
     /// done, so it belongs on a background task.
     pub fn run(&self, cancel: &CancelToken) -> TaskOutput {
-        let output = self.key.run(self.width, cancel)?;
+        let output = self.key.run(self.options, cancel)?;
 
         // A copy of the whole document, which the UI thread has no reason
         // to make once the task is already holding it.
@@ -99,7 +116,7 @@ impl<K: OutputKey> OutputRequest<K> {
 
     /// The output this request produced, ready for the cache.
     pub fn into_value(self, output: TaskOutput) -> OutputValue<K> {
-        OutputValue::new(self.key, self.width, output)
+        OutputValue::new(self.key, self.options, output)
     }
 }
 
@@ -107,8 +124,7 @@ impl<K: OutputKey> OutputRequest<K> {
 /// the document, or the error that came instead of one.
 pub struct OutputValue<K> {
     key: K,
-    /// The render width this output was produced at
-    width: usize,
+    options: OutputOptions,
     /// Whether the repo may have moved on since this output was produced
     dirty: bool,
     /// Rank in the order the cache received its documents in.
@@ -119,10 +135,10 @@ pub struct OutputValue<K> {
 
 impl<K: OutputKey> OutputValue<K> {
     /// Index the output, and store it under its key
-    pub fn new(key: K, width: usize, output: TaskOutput) -> Self {
+    fn new(key: K, options: OutputOptions, output: TaskOutput) -> Self {
         Self {
             key,
-            width,
+            options,
             dirty: false,
             serial: 0,
             output: output.map(LargeString::new).map_err(|err| err.to_string()),
@@ -135,10 +151,12 @@ impl<K: OutputKey> OutputValue<K> {
         self.output.as_ref().map_err(String::as_str)
     }
 
-    /// Whether this output is still what a panel of the given render
-    /// width is to show
-    fn is_fresh(&self, width: usize) -> bool {
-        !self.dirty && self.width == width
+    pub fn context_lines(&self) -> Option<usize> {
+        self.options.context_lines
+    }
+
+    fn is_fresh(&self, options: OutputOptions) -> bool {
+        !self.dirty && self.options == options
     }
 }
 
@@ -217,7 +235,7 @@ impl<K: OutputKey> OutputCache<K> {
     pub fn is_fresh(&self, request: &OutputRequest<K>) -> bool {
         self.documents
             .get(&request.key)
-            .is_some_and(|value| value.is_fresh(request.width))
+            .is_some_and(|value| value.is_fresh(request.options))
     }
 
     /// The best the cache can do for `key`: its own output, or that of
@@ -285,7 +303,7 @@ mod tests {
         width: usize,
         text: &str,
     ) {
-        cache.insert_document(OutputValue::new(key.clone(), width, Ok(text.to_owned())));
+        cache.insert_document(request(key, width).into_value(Ok(text.to_owned())));
     }
 
     fn text_of(value: Option<&OutputValue<CommitShowKey>>) -> String {
@@ -326,9 +344,9 @@ mod tests {
         let narrow = request(&diff_tool, PANEL_WIDTH);
         let wide = request(&diff_tool, PANEL_WIDTH * 2);
 
-        assert!(narrow.differs_only_in_width(&wide));
-        assert!(wide.differs_only_in_width(&narrow));
-        assert!(!narrow.differs_only_in_width(&narrow));
+        assert!(narrow.conflicts_with(&wide));
+        assert!(wide.conflicts_with(&narrow));
+        assert!(!narrow.conflicts_with(&narrow));
     }
 
     #[test]
@@ -336,9 +354,7 @@ mod tests {
         let key = CommitShowKey::new(Bookmark(head("abc", "111")), DiffFormat::DiffTool(None));
         let other = CommitShowKey::new(Bookmark(head("def", "222")), DiffFormat::DiffTool(None));
 
-        assert!(
-            !request(&key, PANEL_WIDTH).differs_only_in_width(&request(&other, PANEL_WIDTH * 2))
-        );
+        assert!(!request(&key, PANEL_WIDTH).conflicts_with(&request(&other, PANEL_WIDTH * 2)));
     }
 
     #[test]
@@ -347,7 +363,7 @@ mod tests {
 
         assert!(
             !request(&color_words, PANEL_WIDTH)
-                .differs_only_in_width(&request(&color_words, PANEL_WIDTH * 2))
+                .conflicts_with(&request(&color_words, PANEL_WIDTH * 2))
         );
     }
 

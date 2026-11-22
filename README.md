@@ -59,6 +59,7 @@ Built in Rust with Ratatui. Interacts with `jj` CLI.
   with `W`
   - Toggle the full diff body with `=` in Files or Log, then press `=` again
     to restore the split. List navigation and diff scrolling still work.
+  - Show fewer or more lines of diff context with `{` or `}` in Files or Log.
   - Render the git diff with [delta](https://github.com/dandavison/delta) by
     toggling on to it, for as long as delta is installed; it is run in the
     colors the app draws a diff in

@@ -21,6 +21,7 @@ pub use log_panel::LogPanel;
 pub use op_show::OpShowKey;
 pub use op_show::OpShowPanel;
 pub use output_cache::OutputKey;
+pub use output_cache::OutputOptions;
 pub use output_cache::OutputRequest;
 pub use output_panel::OutputPanel;
 pub use sections::Row;

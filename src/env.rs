@@ -165,6 +165,19 @@ pub struct JjConfig {
     pub blazingjj: JjConfigBlazingjj,
     pub ui: JjConfigUi,
     pub templates: JjConfigTemplates,
+    diff: JjConfigDiff,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(rename_all = "kebab-case", default)]
+struct JjConfigDiff {
+    git: JjConfigPatch,
+    color_words: JjConfigPatch,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+struct JjConfigPatch {
+    context: Option<usize>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -277,6 +290,23 @@ pub struct JjConfigTemplates {
 }
 
 impl JjConfig {
+    /// The context jj starts a patch with, where it controls the context.
+    pub fn diff_context_lines(&self, format: &DiffFormat) -> Option<usize> {
+        let builtin = match format {
+            DiffFormat::Git | DiffFormat::Delta(_) | DiffFormat::Pager(_) => ":git",
+            DiffFormat::ColorWords => ":color-words",
+            DiffFormat::DiffTool(Some(tool)) => tool,
+            DiffFormat::DiffTool(None) => self.ui.diff.tool.as_ref()?.as_str()?,
+            DiffFormat::Summary | DiffFormat::Stat => return None,
+        };
+        let patch = match builtin {
+            ":git" => &self.diff.git,
+            ":color-words" => &self.diff.color_words,
+            _ => return None,
+        };
+        Some(patch.context.unwrap_or(3))
+    }
+
     pub fn diff_format(&self) -> DiffFormat {
         self.blazingjj
             .diff_format
@@ -1018,6 +1048,32 @@ mod tests {
         config(&format!("blazingjj.editor = {setting}\n"))
             .editor()
             .expect("the setting configures an editor")
+    }
+
+    #[test]
+    fn context_adjustment_starts_with_the_configured_patch_context() {
+        let config =
+            config("diff.git.context = 7\ndiff.color-words.context = 0\nui.diff.tool = \":git\"");
+        let patch_pager = pager(r#""delta""#);
+        for format in [
+            DiffFormat::Git,
+            DiffFormat::Pager(patch_pager.clone()),
+            DiffFormat::Delta(Box::new(patch_pager)),
+            DiffFormat::DiffTool(Some(":git".to_owned())),
+            DiffFormat::DiffTool(None),
+        ] {
+            assert_eq!(config.diff_context_lines(&format), Some(7), "{format:?}");
+        }
+        assert_eq!(config.diff_context_lines(&DiffFormat::ColorWords), Some(0));
+        assert_eq!(
+            JjConfig::default().diff_context_lines(&DiffFormat::Git),
+            Some(3)
+        );
+        assert_eq!(config.diff_context_lines(&DiffFormat::Stat), None);
+        assert_eq!(
+            config.diff_context_lines(&DiffFormat::DiffTool(Some("difft".to_owned()))),
+            None
+        );
     }
 
     #[test]

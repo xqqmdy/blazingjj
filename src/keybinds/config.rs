@@ -87,6 +87,8 @@ pub struct DetailsPanelKeybindsConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct DiffViewKeybindsConfig {
     pub toggle_fullscreen: Option<Keybind>,
+    pub decrease_context: Option<Keybind>,
+    pub increase_context: Option<Keybind>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

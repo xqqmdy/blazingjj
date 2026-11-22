@@ -85,6 +85,9 @@ pub struct OutputPanel<K: OutputKey> {
     /// to when it changes rather than whenever anything else does.
     configured_format: DiffFormat,
 
+    /// A session override after the user adjusts the context in this tab.
+    diff_context_lines: Option<usize>,
+
     /// Where the command is run, so it does not block the UI thread
     background_tasks: BackgroundTasks,
 }
@@ -104,6 +107,7 @@ impl<K: OutputKey> OutputPanel<K> {
             wait: PanelWait::default(),
             diff_format: get_env().jj_config.diff_format(),
             configured_format: get_env().jj_config.diff_format(),
+            diff_context_lines: None,
             background_tasks,
         }
     }
@@ -125,18 +129,43 @@ impl<K: OutputKey> OutputPanel<K> {
         self.update_for_width(self.panel.columns() as usize);
     }
 
+    /// Change the context from its current value, or from the jj default
+    /// before the first adjustment. Tools that control their own context
+    /// and short formats have no context to adjust here.
+    pub fn adjust_context_lines(&mut self, step: isize) {
+        let Some(default) = get_env().jj_config.diff_context_lines(&self.diff_format) else {
+            return;
+        };
+        let current = self.diff_context_lines.unwrap_or(default);
+        let next = current.saturating_add_signed(step);
+        if next != current {
+            self.diff_context_lines = Some(next);
+            self.update();
+        }
+    }
+
+    fn context_override(&self, format: &DiffFormat) -> Option<usize> {
+        self.diff_context_lines
+            .filter(|_| get_env().jj_config.diff_context_lines(format).is_some())
+    }
+
+    fn render_request(&self, subject: K::Subject, panel_width: usize) -> OutputRequest<K> {
+        OutputRequest::new(K::new(subject, self.diff_format.clone()), panel_width)
+            .with_context_lines(self.context_override(&self.diff_format))
+    }
+
     fn update_for_width(&mut self, panel_width: usize) {
-        let request = self.subject.clone().map(|subject| {
-            OutputRequest::new(K::new(subject, self.diff_format.clone()), panel_width)
-        });
+        let request = self
+            .subject
+            .clone()
+            .map(|subject| self.render_request(subject, panel_width));
 
         if request != self.request {
-            // The request we were waiting for is for a panel that has
-            // since changed size, so there is nothing left for it to fill.
+            // A rendering at a different size or context is no longer wanted.
             if let Some(stale) = &self.request
                 && request
                     .as_ref()
-                    .is_some_and(|request| request.differs_only_in_width(stale))
+                    .is_some_and(|request| request.conflicts_with(stale))
             {
                 self.background_tasks
                     .cancel(&K::slot(self.owner, stale.clone()));
@@ -180,10 +209,7 @@ impl<K: OutputKey> OutputPanel<K> {
         };
         let Some(request) = ahead_of(&self.active, shown, PREFETCH_AHEAD)
             .iter()
-            .map(|subject| {
-                let key = K::new(subject.clone(), self.diff_format.clone());
-                OutputRequest::new(key, panel_width)
-            })
+            .map(|subject| self.render_request(subject.clone(), panel_width))
             .find(|request| !self.cache.is_fresh(request))
         else {
             return;
@@ -207,12 +233,13 @@ impl<K: OutputKey> OutputPanel<K> {
     /// A result for something the user has already moved on from is cached
     /// too: it is what makes coming back to it instant.
     pub fn task_done(&mut self, request: OutputRequest<K>, output: TaskOutput) {
-        // A rendering at a width the panel has since left would replace
-        // the one it is waiting for.
-        if self
-            .request
-            .as_ref()
-            .is_some_and(|wanted| wanted.differs_only_in_width(&request))
+        // Discard obsolete renderings rather than letting one replace the
+        // current output, even if it was prefetched for a different item.
+        if request.context_lines() != self.context_override(request.key().format())
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|wanted| wanted.conflicts_with(&request))
         {
             return;
         }
@@ -278,22 +305,11 @@ impl<K: OutputKey> OutputPanel<K> {
         if columns != self.panel.columns() {
             self.update_for_width(columns as usize);
         }
-        let shown = self.to_render();
-        let title = match &shown {
-            Some(shown) => shown.title.clone(),
-            None => self.title.clone(),
-        };
-        // The format of what is on screen, which while we wait for a
-        // toggle to take effect is still the one it went up in
-        let format = match &shown {
-            Some(shown) => shown.key.format(),
-            None => &self.diff_format,
-        };
-        let format = Line::styled(format!(" {format} "), Role::Hint.style());
-
-        if let Some(shown) = shown
+        if let Some(shown) = self.to_render()
             && let Some(value) = self.cache.get(&shown.key)
         {
+            let title = shown.title.clone();
+            let format = format_hint(shown.key.format(), value.context_lines());
             // Read new content from its top, but stay put while what is
             // on screen is only being produced again
             let on_screen = self.shown.as_ref().map(|shown| &shown.key);
@@ -324,9 +340,10 @@ impl<K: OutputKey> OutputPanel<K> {
         }
 
         // Say that we are waiting, once the wait is worth saying
+        let format = format_hint(&self.diff_format, self.context_override(&self.diff_format));
         self.panel
             .render_context::<TextContent>(self.wait.message(K::COMMAND))
-            .title(panel_title(title))
+            .title(panel_title(self.title.clone()))
             .title_right(format)
             .draw(f, area);
     }
@@ -347,6 +364,14 @@ impl<K: OutputKey> OutputPanel<K> {
         }
         None
     }
+}
+
+fn format_hint(format: &DiffFormat, context_lines: Option<usize>) -> Line<'static> {
+    let label = match context_lines {
+        Some(lines) => format!(" {format} U{lines} "),
+        None => format!(" {format} "),
+    };
+    Line::styled(label, Role::Hint.style())
 }
 
 /// The `count` subjects following `shown` in `active`. A subject the tab
@@ -390,6 +415,7 @@ mod tests {
     use crate::commander::cancel::CancelToken;
     use crate::env::set_test_env;
     use crate::event::AppEvent;
+    use crate::ui::panel::OutputOptions;
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct WidthKey(DiffFormat);
@@ -418,10 +444,18 @@ mod tests {
             self.0.render_width(panel_width)
         }
 
-        fn run(&self, width: usize, _cancel: &CancelToken) -> TaskOutput {
-            let lines = if width >= 100 { 5 } else { 80 };
+        fn run(&self, options: OutputOptions, _cancel: &CancelToken) -> TaskOutput {
+            let width = options.width;
+            let lines = if width >= 100 || options.context_lines == Some(0) {
+                5
+            } else {
+                80
+            };
+            let context = options
+                .context_lines
+                .map_or(String::new(), |lines| format!(", context {lines}"));
             Ok((1..=lines)
-                .map(|row| format!("row {row:02}, width {width}\n"))
+                .map(|row| format!("row {row:02}, width {width}{context}\n"))
                 .collect())
         }
 
@@ -469,14 +503,14 @@ mod tests {
         else {
             panic!("expected a render result");
         };
-        assert!(
-            result
-                .output
-                .as_ref()
-                .unwrap()
-                .starts_with(&format!("row 01, width {width}\n"))
-        );
-        let request = OutputRequest::new(WidthKey(panel.diff_format.clone()), width);
+        let context = panel.context_override(&panel.diff_format);
+        let request = OutputRequest::new(WidthKey(panel.diff_format.clone()), width)
+            .with_context_lines(context);
+        let first_line = match context {
+            Some(lines) => format!("row 01, width {width}, context {lines}\n"),
+            None => format!("row 01, width {width}\n"),
+        };
+        assert!(result.output.as_ref().unwrap().starts_with(&first_line));
         assert_eq!(panel.request.as_ref(), Some(&request));
         panel.background_tasks.finish(&result);
         panel.task_done(request.clone(), result.output);
@@ -525,6 +559,41 @@ mod tests {
         assert!(draw(&mut panel, &mut terminal, 0).contains("row 01, width 0"));
         assert!(!panel.needs_periodic_redraw());
         assert!(!panel.background_tasks.is_running(&TaskSlot::RepoOpId));
+    }
+
+    #[test]
+    fn context_changes_keep_the_anchor_and_ignore_late_old_output() {
+        let (mut panel, receiver) = fixture(DiffFormat::Git);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+
+        draw(&mut panel, &mut terminal, 60);
+        let default_request = finish_render(&mut panel, &receiver, 0);
+        assert_eq!(default_request.context_lines(), None);
+        draw(&mut panel, &mut terminal, 60);
+        panel.handle_event(DetailsPanelEvent::ToggleWrap);
+        panel.handle_event(DetailsPanelEvent::ScrollDownPage);
+        assert!(draw(&mut panel, &mut terminal, 60).contains("row 19"));
+
+        panel.adjust_context_lines(-3);
+        let zero_request = finish_render(&mut panel, &receiver, 0);
+        assert_eq!(zero_request.context_lines(), Some(0));
+        panel.task_done(default_request, Ok("late default context".to_owned()));
+        assert!(draw(&mut panel, &mut terminal, 60).contains("row 01, width 0, context 0"));
+        assert!(
+            terminal.backend().buffer().content()[60..120]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("git U0")
+        );
+
+        panel.adjust_context_lines(-1);
+        assert_eq!(panel.request, Some(zero_request));
+        assert!(!panel.needs_periodic_redraw());
+        panel.adjust_context_lines(1);
+        let one_request = finish_render(&mut panel, &receiver, 0);
+        assert_eq!(one_request.context_lines(), Some(1));
+        assert!(draw(&mut panel, &mut terminal, 60).contains("row 19, width 0, context 1"));
     }
 
     const ACTIVE: [u32; 5] = [1, 2, 3, 4, 5];

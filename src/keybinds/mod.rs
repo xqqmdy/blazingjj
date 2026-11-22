@@ -16,6 +16,7 @@ pub use confirm_popup::ConfirmPopupEvent;
 pub use confirm_popup::ConfirmPopupKeybinds;
 pub use details_panel::DetailsPanelEvent;
 pub use details_panel::DetailsPanelKeybinds;
+pub use diff_view::DiffViewEvent;
 pub use diff_view::DiffViewKeybinds;
 pub use evolog_tab::EvologTabEvent;
 pub use evolog_tab::EvologTabKeybinds;

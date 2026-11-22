@@ -118,15 +118,23 @@ toggle-diff-format = "w"
 toggle-wrap = "shift+w"
 ```
 
-### Fullscreen diff
+### Log and Files diff view
 
-In the Log and Files tabs, this hides or restores the list without
-changing the split. Keyboard navigation still changes the selected item;
-the mouse wheel scrolls the diff throughout the tab while the list is hidden.
+Fullscreen hides or restores the list without changing the split. Keyboard
+navigation still changes the selected item; the mouse wheel scrolls the diff
+throughout the tab while the list is hidden.
+
+The braces change the number of unchanged lines on each side of a hunk by one,
+starting from the jj setting and stopping at zero. The `U` number beside the
+format shows the override for the current tab. It works with Git, color words,
+and pagers that render the Git patch, including Delta. These changes do not
+write to jj config.
 
 ```toml
 [blazingjj.keybinds.diff-view]
 toggle-fullscreen = "="
+decrease-context = "{"
+increase-context = "}"
 ```
 
 ### Log tab

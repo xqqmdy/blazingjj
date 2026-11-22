@@ -27,6 +27,7 @@ use crate::event::Mouse;
 use crate::keybinds::Binding;
 use crate::keybinds::DetailsPanelEvent;
 use crate::keybinds::DetailsPanelKeybinds;
+use crate::keybinds::DiffViewEvent;
 use crate::keybinds::DiffViewKeybinds;
 use crate::keybinds::LogTabEvent;
 use crate::keybinds::LogTabKeybinds;
@@ -344,8 +345,11 @@ impl<'a> LogTab<'a> {
             }
         }
 
-        if self.diff_view_keybinds.toggles_fullscreen(key) {
-            self.pane_divider.toggle_details_fullscreen();
+        if let Some(action) = self.diff_view_keybinds.match_event(key) {
+            match action {
+                DiffViewEvent::ToggleFullscreen => self.pane_divider.toggle_details_fullscreen(),
+                DiffViewEvent::ChangeContext(step) => self.head_panel.adjust_context_lines(step),
+            }
             self.marks_taken();
             return Ok(ComponentInputResult::Handled);
         }
@@ -815,7 +819,7 @@ mod tests {
             tab.keybinds.match_event(plus),
             LogTabEvent::Goto(Relation::Child)
         );
-        assert!(!tab.diff_view_keybinds.toggles_fullscreen(plus));
+        assert_eq!(tab.diff_view_keybinds.match_event(plus), None);
 
         tab.input(Event::Key(KeyCode::Char('r').into()))?;
         tab.input(fullscreen.clone())?;

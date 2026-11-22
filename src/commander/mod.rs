@@ -361,6 +361,14 @@ impl JjCommand {
         self
     }
 
+    /// Override the unchanged lines shown before and after a diff hunk.
+    pub fn diff_context(mut self, context_lines: Option<usize>) -> Self {
+        if let Some(lines) = context_lines {
+            self.args.push(format!("--context={lines}").into());
+        }
+        self
+    }
+
     /// Pass `--ignore-working-copy`, so the command reads the repo as it
     /// stands without snapshotting the files first.
     ///

@@ -2,6 +2,7 @@
  */
 
 use super::output_cache::OutputKey;
+use super::output_cache::OutputOptions;
 use super::output_cache::OutputRequest;
 use super::output_panel::OutputPanel;
 use crate::app::TabId;
@@ -53,9 +54,9 @@ impl OutputKey for EvologShowKey {
         self.format.render_width(panel_width)
     }
 
-    fn run(&self, width: usize, cancel: &CancelToken) -> TaskOutput {
+    fn run(&self, options: OutputOptions, cancel: &CancelToken) -> TaskOutput {
         let mut commander = new_commander();
-        commander.limit_width(width);
+        commander.limit_width(options.width);
         Ok(commander
             .build_jj_evolog_entry(&self.commit_id, &self.format, true)
             .color()

@@ -29,6 +29,7 @@ use crate::event::Mouse;
 use crate::keybinds::Binding;
 use crate::keybinds::DetailsPanelEvent;
 use crate::keybinds::DetailsPanelKeybinds;
+use crate::keybinds::DiffViewEvent;
 use crate::keybinds::DiffViewKeybinds;
 use crate::keybinds::FilesTabEvent;
 use crate::keybinds::FilesTabKeybinds;
@@ -44,6 +45,7 @@ use crate::ui::dialog::files_context_menu;
 use crate::ui::panel::ListPane;
 use crate::ui::panel::MouseInput;
 use crate::ui::panel::OutputKey;
+use crate::ui::panel::OutputOptions;
 use crate::ui::panel::OutputPanel;
 use crate::ui::panel::OutputRequest;
 use crate::ui::panel::copy_marked;
@@ -117,16 +119,18 @@ impl OutputKey for FileDiffKey {
         self.format.render_width(panel_width)
     }
 
-    fn run(&self, width: usize, cancel: &CancelToken) -> TaskOutput {
+    fn run(&self, options: OutputOptions, cancel: &CancelToken) -> TaskOutput {
         let mut commander = new_commander();
-        commander.limit_width(width);
+        commander.limit_width(options.width);
         // A file listed without a path has no diff, which is an empty
         // document rather than a failure.
         let Some(command) = commander.build_file_diff(&self.head, &self.file, &self.format, true)
         else {
             return Ok(String::new());
         };
-        Ok(command.run_cancellable(cancel)?)
+        Ok(command
+            .diff_context(options.context_lines)
+            .run_cancellable(cancel)?)
     }
 
     fn slot(owner: TabId, request: OutputRequest<Self>) -> TaskSlot {
@@ -513,8 +517,15 @@ impl Component for FilesTab {
                 }
             }
 
-            if self.diff_view_keybinds.toggles_fullscreen(key) {
-                self.pane_divider.toggle_details_fullscreen();
+            if let Some(action) = self.diff_view_keybinds.match_event(key) {
+                match action {
+                    DiffViewEvent::ToggleFullscreen => {
+                        self.pane_divider.toggle_details_fullscreen()
+                    }
+                    DiffViewEvent::ChangeContext(step) => {
+                        self.diff_panel.adjust_context_lines(step)
+                    }
+                }
                 return Ok(ComponentInputResult::Handled);
             }
 
