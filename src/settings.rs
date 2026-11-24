@@ -231,7 +231,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "blazingjj.delta.side-by-side",
         section: "Diffs",
-        doc: "Whether delta renders a diff in two columns rather than one.",
+        doc: "Whether delta renders a diff in two columns rather than one. Toggling the diff format in the details panel takes it to the other layout for the panel without writing the setting.",
         fallback: "false",
         kind: SettingKind::Toggle(|| get_env().jj_config.delta_side_by_side()),
     },

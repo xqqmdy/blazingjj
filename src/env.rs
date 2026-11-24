@@ -356,7 +356,7 @@ impl JjConfig {
             "--inspect-raw-lines=false".to_owned(),
         ];
         if delta.side_by_side {
-            args.push("--side-by-side".to_owned());
+            args.push(DELTA_SIDE_BY_SIDE.to_owned());
         }
         if delta.line_numbers {
             args.push("--line-numbers".to_owned());
@@ -734,6 +734,13 @@ enum ConfiguredDiffFormat {
 /// The program the [delta](DiffFormat::Delta) format renders with.
 const DELTA: &str = "delta";
 
+/// The argument asking delta for the two columns it draws a diff in.
+const DELTA_SIDE_BY_SIDE: &str = "--side-by-side";
+
+/// The argument asking delta for one column again, which is what it
+/// takes to overrule a git config that asks for two.
+const DELTA_INLINE: &str = "--features=-side-by-side";
+
 /// Whether delta is there to be run, looked up the once. The PATH does
 /// not change under a running app, and a format that is offered while
 /// nothing is configured for it is one asked about often enough that
@@ -859,6 +866,29 @@ impl DiffPager {
             .map(|arg| arg.replace(WIDTH_PLACEHOLDER, &width.to_string()))
             .collect()
     }
+
+    /// The same command drawing its diff the other way: in two columns
+    /// rather than one, or in one rather than two. The layout asked for
+    /// is said outright either way, so that a git config delta reads as
+    /// well has no say in it.
+    fn toggled_delta_layout(&self) -> Self {
+        let mut args = self.args.clone();
+        let split = args.iter().any(|arg| arg == DELTA_SIDE_BY_SIDE);
+        args.retain(|arg| arg != DELTA_SIDE_BY_SIDE && arg != DELTA_INLINE);
+        args.push(
+            if split {
+                DELTA_INLINE
+            } else {
+                DELTA_SIDE_BY_SIDE
+            }
+            .to_owned(),
+        );
+
+        Self {
+            program: self.program.clone(),
+            args,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -886,14 +916,43 @@ impl DiffFormat {
         let pager = || config.diff_pager().map(DiffFormat::Pager);
         let diff_tool = || config.diff_tool().map(DiffFormat::DiffTool);
 
+        // delta draws a patch in one column or two, which is a layout to
+        // toggle between, and the formats that need nothing installed
+        // are left out while there is delta to draw either: what is
+        // worth toggling through is what the configuration has a program
+        // for. Without delta, the two that need nothing are all there is.
+        if let Some(configured) = delta() {
+            if *self == configured {
+                return configured
+                    .toggled_delta()
+                    .expect("a delta format has another layout to toggle to");
+            }
+            if matches!(self, DiffFormat::Delta(_)) {
+                return pager().or_else(diff_tool).unwrap_or(configured);
+            }
+            return match self {
+                DiffFormat::Pager(_) => diff_tool().unwrap_or(configured),
+                _ => configured,
+            };
+        }
+
         match self {
             DiffFormat::ColorWords => Some(DiffFormat::Git),
-            DiffFormat::Git => delta().or_else(pager).or_else(diff_tool),
-            DiffFormat::Delta(_) => pager().or_else(diff_tool),
+            DiffFormat::Git | DiffFormat::Delta(_) => pager().or_else(diff_tool),
             DiffFormat::Pager(_) => diff_tool(),
             _ => None,
         }
         .unwrap_or(DiffFormat::ColorWords)
+    }
+
+    /// The delta format drawing its diff the other way: in one column
+    /// rather than two, or in two rather than one.
+    fn toggled_delta(self) -> Option<DiffFormat> {
+        let DiffFormat::Delta(pager) = self else {
+            return None;
+        };
+
+        Some(DiffFormat::Delta(Box::new(pager.toggled_delta_layout())))
     }
 
     /// The pager the output of this format is piped through, if any.
@@ -1265,7 +1324,8 @@ mod tests {
 
     /// A delta named as the pager is the user's to run as they spelled
     /// it out, which is not the delta the app runs itself, so both are
-    /// toggled through.
+    /// toggled through, the app's own delta coming first in either of
+    /// its layouts.
     #[test]
     fn delta_and_a_pager_of_the_users_own_are_each_offered() {
         DELTA_INSTALLED.set(true);
@@ -1273,10 +1333,63 @@ mod tests {
         let config = config("blazingjj.diff-pager = \"delta\"\nblazingjj.diff-tool = \"difft\"\n");
         let delta = DiffFormat::Git.get_next(&config);
         assert!(matches!(delta, DiffFormat::Delta(_)), "{delta:?}");
+
+        let flipped = delta.get_next(&config);
+        let DiffFormat::Delta(configured) = &delta else {
+            unreachable!("the delta format was just matched");
+        };
+        let DiffFormat::Delta(other) = &flipped else {
+            panic!("delta toggles to its other layout: {flipped:?}");
+        };
+        assert_ne!(configured, other);
+
+        let paged = DiffFormat::Pager(pager(r#""delta""#));
+        assert_eq!(flipped.get_next(&config), paged);
         assert_eq!(
-            delta.get_next(&config),
-            DiffFormat::Pager(pager(r#""delta""#))
+            paged.get_next(&config),
+            DiffFormat::DiffTool(Some("difft".to_owned()))
         );
+        assert_eq!(
+            DiffFormat::DiffTool(Some("difft".to_owned())).get_next(&config),
+            delta
+        );
+    }
+
+    /// delta draws a patch in one column or two, the configuration
+    /// saying which it starts in, and toggling is what asks for the
+    /// other of the two outright, a git config delta reads as well
+    /// having no say in it.
+    #[test]
+    fn toggling_delta_asks_for_its_other_layout() {
+        DELTA_INSTALLED.set(true);
+
+        let args = |format: &DiffFormat| {
+            let DiffFormat::Delta(pager) = format else {
+                panic!("delta is what is configured: {format:?}");
+            };
+            pager.args(PANEL_WIDTH)
+        };
+
+        for (configured, wanted) in [(true, false), (false, true)] {
+            let config = config(&format!(
+                "blazingjj.diff-format = \"delta\"\nblazingjj.delta.side-by-side = {configured}\n"
+            ));
+            let split = config.diff_format();
+            let other = split.get_next(&config);
+
+            let asked_for = args(&other);
+            assert_eq!(
+                asked_for.contains(&DELTA_SIDE_BY_SIDE.to_owned()),
+                wanted,
+                "{asked_for:?}"
+            );
+            assert_eq!(
+                asked_for.contains(&DELTA_INLINE.to_owned()),
+                !wanted,
+                "the other layout is asked for outright: {asked_for:?}"
+            );
+            assert_eq!(other.get_next(&config), split);
+        }
     }
 
     /// What delta renders with is worked out rather than configured: the

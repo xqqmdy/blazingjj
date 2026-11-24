@@ -138,7 +138,7 @@ You can optionally configure the following options through your jj config:
   - `$width` in an argument stands for the columns the details panel has, which a pager that cannot find out for itself needs to be told
   - Setting it makes `pager` the default format, unless `blazingjj.diff-format` says otherwise, and adds it to what `w` toggles through
   - A delta named here is run as you spelled it out, which is not the `delta` format the app runs itself; both are toggled through where both are there
-- `blazingjj.delta.side-by-side`: Whether delta renders a diff in two columns rather than one. Defaults to `false`
+- `blazingjj.delta.side-by-side`: Whether delta renders a diff in two columns rather than one. Defaults to `false`. The `w` toggle in the details panel takes it to the other layout for that panel, without writing the setting
 - `blazingjj.delta.line-numbers`: Whether delta numbers the lines of a diff it renders. Defaults to `false`
 - `blazingjj.styles.apply-to-delta`: Whether delta is run with the colors a diff is drawn in, so that what it renders into the panel matches the rest. Defaults to `true`
   - A syntax theme is the whole of what delta draws a diff in, the tints under the changed lines as much as the highlighting of the text, and it cannot be handed over color by color. So where delta has a theme named after your scheme — `Catppuccin Mocha` for `catppuccin-mocha`, `Solarized (dark)` for `solarized-dark`, and whatever else you have installed for `bat` — it draws the diff by that theme, and only what you set for a `diff-*` element yourself is handed over on top of it
@@ -201,7 +201,7 @@ See all key mappings for the current tab with `?`.
   - Scroll down/up by one line with `Ctrl+e`/`Ctrl+y`
   - Scroll down/up by a half page with `Ctrl+d`/`Ctrl+u`
   - Scroll down/up by a full page with `Ctrl+f`/`Ctrl+b`
-- Change details panel diff format between color words (default) and Git (and a diff pager and diff tool if set) with `w`
+- Change details panel diff format with `w`: delta's two layouts, in one column and in two, where delta is installed, and color words (default) and Git where it is not; a diff pager and diff tool are toggled through as well when set
 - Toggle details panel wrapping with `W`
 - Toggle between horizontal and vertical split with whatever key you bind
   `toggle-layout` to, which comes unbound
