@@ -29,12 +29,113 @@ use crate::event::Mouse;
 use crate::keybinds::DetailsPanelEvent;
 use crate::theme::Role;
 use crate::ui::styles::panel_title;
+use crate::ui::utils::LargeString;
 use crate::ui::utils::PanelWait;
 use crate::ui::utils::error_text;
 
 /// How many of the documents just after the one on screen are produced
 /// before the user asks for them.
 const PREFETCH_AHEAD: usize = 5;
+
+/// How many lines around the middle of the panel are remembered, the
+/// middle one included, so that the same content can be found again in a
+/// rendering with a different amount of context.
+const CENTER_LINES: usize = 5;
+
+/// What the panel showed in the middle of its content area, remembered by
+/// text so that a rendering with a different amount of context keeps it
+/// there rather than pushing it down with the lines added above it.
+struct Center {
+    /// Lines of the content around the middle, the middle one included.
+    lines: Vec<String>,
+    /// Index in `lines` of the line that was in the middle.
+    center: usize,
+    /// Index in the content of that line.
+    line: usize,
+}
+
+impl Center {
+    /// Take down `line` of `document` and the lines around it, if the
+    /// document has it.
+    fn capture(document: &LargeString, line: usize) -> Option<Self> {
+        let last = document.lines().checked_sub(1)?;
+        let line = line.min(last);
+        let start = line.saturating_sub(CENTER_LINES / 2);
+        Some(Self {
+            lines: document.plain_lines(start, CENTER_LINES),
+            center: line - start,
+            line,
+        })
+    }
+
+    /// The top line that puts what this centers on back in the middle of a
+    /// panel showing `document` with `rows` rows of content, or the nearest
+    /// surviving line when what it centers on is gone.
+    fn top_line(&self, document: &LargeString, rows: u16) -> Option<u16> {
+        let all = document.plain_lines(0, document.lines());
+        let middle = i32::from(rows / 2);
+
+        // A longer stretch of lines is less likely to occur more than once,
+        // but more context can also take away or bring in the omission
+        // marker it was part of, so fall back to a shorter one.
+        for size in [self.lines.len(), 3] {
+            if size == 0 || size > self.lines.len() {
+                continue;
+            }
+            let start = self
+                .center
+                .saturating_sub(size / 2)
+                .min(self.lines.len() - size);
+            let within = self.center - start;
+            let expected = self.line as i32 - within as i32;
+            let Some(at) = nearest_window(&all, &self.lines[start..start + size], expected) else {
+                continue;
+            };
+            return Some((at as i32 + within as i32 - middle).max(0) as u16);
+        }
+
+        // The line in the middle may be context the new rendering leaves
+        // out, so keep whatever in the remembered stretch survives nearest
+        // to it.
+        let mut order: Vec<usize> = (0..self.lines.len()).collect();
+        order.sort_by_key(|&index| (index as i32 - self.center as i32).abs());
+        for index in order {
+            let line = &self.lines[index];
+            if line.is_empty() {
+                continue;
+            }
+            let offset = index as i32 - self.center as i32;
+            let Some(at) = nearest_line(&all, line, self.line as i32 + offset) else {
+                continue;
+            };
+            return Some((at as i32 - (middle + offset)).max(0) as u16);
+        }
+        None
+    }
+}
+
+/// Where `window` occurs in `lines` nearest to `expected`, as the index of
+/// its first line.
+fn nearest_window(lines: &[String], window: &[String], expected: i32) -> Option<usize> {
+    lines
+        .windows(window.len())
+        .enumerate()
+        .filter(|(_, candidate)| *candidate == window)
+        .map(|(at, _)| (at, (at as i32 - expected).abs()))
+        .min_by_key(|&(_, distance)| distance)
+        .map(|(at, _)| at)
+}
+
+/// Where `line` occurs in `lines` nearest to `expected`.
+fn nearest_line(lines: &[String], line: &str, expected: i32) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.as_str() == line)
+        .map(|(at, _)| (at, (at as i32 - expected).abs()))
+        .min_by_key(|&(_, distance)| distance)
+        .map(|(at, _)| at)
+}
 
 /// What the panel renders, and the title it renders it under. The title
 /// travels with the content, so that what is left on screen while the
@@ -88,6 +189,10 @@ pub struct OutputPanel<K: OutputKey> {
     /// A session override after the user adjusts the context in this tab.
     diff_context_lines: Option<usize>,
 
+    /// What the middle of the panel showed when the context was last
+    /// adjusted, with the context to keep it in place for.
+    center: Option<(K, usize, Center)>,
+
     /// Where the command is run, so it does not block the UI thread
     background_tasks: BackgroundTasks,
 }
@@ -108,6 +213,7 @@ impl<K: OutputKey> OutputPanel<K> {
             diff_format: get_env().jj_config.diff_format(),
             configured_format: get_env().jj_config.diff_format(),
             diff_context_lines: None,
+            center: None,
             background_tasks,
         }
     }
@@ -115,6 +221,10 @@ impl<K: OutputKey> OutputPanel<K> {
     /// Show `subject` under `title`. Without a subject the panel stays
     /// empty under the title.
     pub fn show(&mut self, subject: Option<K::Subject>, title: String) {
+        // A middle remembered under another document names nothing here.
+        if subject != self.subject {
+            self.center = None;
+        }
         self.subject = subject;
         self.title = title;
         // A tab syncs its panels after the main loop has called
@@ -139,9 +249,26 @@ impl<K: OutputKey> OutputPanel<K> {
         let current = self.diff_context_lines.unwrap_or(default);
         let next = current.saturating_add_signed(step);
         if next != current {
+            // Where the user is looking stays in place while the lines
+            // around it come and go with the context.
+            self.center = self.capture_center(next);
             self.diff_context_lines = Some(next);
             self.update();
         }
+    }
+
+    /// What the panel shows in the middle of its content area, to keep
+    /// there once `context` is rendered.
+    fn capture_center(&self, context: usize) -> Option<(K, usize, Center)> {
+        let shown = self.shown.as_ref()?;
+        let value = self.cache.get(&shown.key)?;
+        // Another rendering standing in for what is shown has its own
+        // lines, which this middle does not describe.
+        if value.key() != &shown.key {
+            return None;
+        }
+        let center = Center::capture(value.output().ok()?, self.panel.center_line() as usize)?;
+        Some((shown.key.clone(), context, center))
     }
 
     fn context_override(&self, format: &DiffFormat) -> Option<usize> {
@@ -292,7 +419,14 @@ impl<K: OutputKey> OutputPanel<K> {
         match event {
             // The next update asks for the output in the new format
             DetailsPanelEvent::ToggleDiffFormat => {
+                self.center = None;
                 self.diff_format = self.diff_format.get_next(&get_env().jj_config)
+            }
+            // Every row comes to show something else, so where the middle
+            // was no longer names the same row.
+            DetailsPanelEvent::ToggleWrap => {
+                self.center = None;
+                self.panel.handle_event(event);
             }
             event => self.panel.handle_event(event),
         }
@@ -315,6 +449,24 @@ impl<K: OutputKey> OutputPanel<K> {
             let on_screen = self.shown.as_ref().map(|shown| &shown.key);
             if !same_document(on_screen, &shown.key) {
                 self.panel.scroll_to(0);
+            }
+
+            // Keep what the context changed around in the middle, rather
+            // than letting the lines added above it push it down.
+            if let Some((key, context, center)) = self.center.take()
+                && key == shown.key
+                && value.key() == &key
+            {
+                if value.context_lines() == Some(context) {
+                    if let Ok(document) = value.output()
+                        && let Some(top) = center.top_line(document, self.panel.rows())
+                    {
+                        self.panel.set_scroll_anchor(top);
+                    }
+                } else {
+                    // The rendering before the new context, still.
+                    self.center = Some((key, context, center));
+                }
             }
 
             match value.output() {
@@ -594,6 +746,147 @@ mod tests {
         let one_request = finish_render(&mut panel, &receiver, 0);
         assert_eq!(one_request.context_lines(), Some(1));
         assert!(draw(&mut panel, &mut terminal, 60).contains("row 19, width 0, context 1"));
+    }
+
+    #[test]
+    fn a_stretch_of_lines_keeps_its_middle_at_the_middle() {
+        let before = LargeString::new(
+            "header\n@@ -1 +1 @@\n context a\n-old\n+new\n context b\nfooter\n".to_owned(),
+        );
+        let center = Center::capture(&before, 3).unwrap();
+
+        // More context has moved the hunk header, but the changed line
+        // and its neighbours are the same.
+        let after = LargeString::new(
+            "header\nmore 1\nmore 2\n@@ -3 +5 @@\n context z\n context a\n-old\n+new\n context b\n context y\nfooter\n"
+                .to_owned(),
+        );
+        // Ten rows put the middle of the panel on row five.
+        assert_eq!(center.top_line(&after, 10), Some(1));
+        assert_eq!(after.plain_lines(6, 1), ["-old"]);
+    }
+
+    #[test]
+    fn a_middle_that_is_gone_leaves_the_nearest_surviving_line_in_place() {
+        let document = |skip: Option<usize>| {
+            LargeString::new(
+                (0..20)
+                    .filter(|index| Some(*index) != skip)
+                    .map(|index| format!("line {index:02}\n"))
+                    .collect(),
+            )
+        };
+        let center = Center::capture(&document(None), 10).unwrap();
+
+        // The line in the middle was context the new rendering leaves out,
+        // so the line just above it keeps the row it had.
+        let after = document(Some(10));
+        assert_eq!(center.top_line(&after, 10), Some(5));
+        assert_eq!(after.plain_lines(9, 1), ["line 09"]);
+    }
+
+    /// A document whose leading context grows and shrinks, as a diff does
+    /// when the context is adjusted.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct ContextKey(DiffFormat);
+
+    impl OutputKey for ContextKey {
+        type Subject = ();
+        type Identity = ();
+
+        const COMMAND: &'static str = "render test diff";
+
+        fn new((): (), format: DiffFormat) -> Self {
+            Self(format)
+        }
+
+        fn format(&self) -> &DiffFormat {
+            &self.0
+        }
+
+        fn identity(&self) -> Option<()> {
+            None
+        }
+
+        fn render_width(&self, panel_width: usize) -> usize {
+            self.0.render_width(panel_width)
+        }
+
+        fn run(&self, options: OutputOptions, _cancel: &CancelToken) -> TaskOutput {
+            let context = options.context_lines.unwrap_or(3);
+            let mut output = String::from("commit header\nstat\n");
+            for index in (0..context).rev() {
+                output.push_str(&format!(" context before {index}\n"));
+            }
+            for index in 0..40 {
+                output.push_str(&format!(" line {index:02}\n"));
+            }
+            for index in 0..context {
+                output.push_str(&format!(" context after {index}\n"));
+            }
+            Ok(output)
+        }
+
+        fn slot(_owner: TabId, _request: OutputRequest<Self>) -> TaskSlot {
+            TaskSlot::RepoOpId
+        }
+    }
+
+    fn draw_context(panel: &mut OutputPanel<ContextKey>, terminal: &mut Terminal<TestBackend>) {
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                panel.draw(f, area);
+            })
+            .unwrap();
+    }
+
+    fn finish_context(panel: &mut OutputPanel<ContextKey>, receiver: &Receiver<AppEvent>) {
+        assert!(panel.needs_periodic_redraw());
+        let AppEvent::TaskDone(result) = receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected a render result");
+        };
+        let request = panel.request.clone().expect("a render was asked for");
+        panel.background_tasks.finish(&result);
+        panel.task_done(request, result.output);
+    }
+
+    /// The text of the content line the middle of the panel shows.
+    fn centered_line(panel: &OutputPanel<ContextKey>) -> String {
+        let key = &panel.shown.as_ref().expect("something is shown").key;
+        let document = panel
+            .cache
+            .get(key)
+            .expect("what is shown is cached")
+            .output()
+            .expect("the test renders a document");
+        document
+            .plain_lines(panel.panel.center_line() as usize, 1)
+            .remove(0)
+    }
+
+    #[test]
+    fn more_context_keeps_what_the_middle_shows_in_place() {
+        set_test_env();
+        let (sender, receiver) = mpsc::channel();
+        let mut panel = OutputPanel::new(TabId::Files, BackgroundTasks::new(sender));
+        panel.diff_format = DiffFormat::Git;
+        panel.show(Some(()), " Test ".to_owned());
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+
+        draw_context(&mut panel, &mut terminal);
+        finish_context(&mut panel, &receiver);
+        draw_context(&mut panel, &mut terminal);
+        let before = centered_line(&panel);
+        assert_eq!(before, " line 04");
+
+        // The extra leading context would push what is shown in the middle
+        // down a row if the panel kept its scroll offset.
+        panel.adjust_context_lines(1);
+        finish_context(&mut panel, &receiver);
+        draw_context(&mut panel, &mut terminal);
+        assert_eq!(centered_line(&panel), before);
     }
 
     const ACTIVE: [u32; 5] = [1, 2, 3, 4, 5];

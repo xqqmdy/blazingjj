@@ -151,6 +151,12 @@ impl<K: OutputKey> OutputValue<K> {
         self.output.as_ref().map_err(String::as_str)
     }
 
+    /// The key this document was produced for. A document standing in for
+    /// an active one carries the key of the one it is.
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
     pub fn context_lines(&self) -> Option<usize> {
         self.options.context_lines
     }

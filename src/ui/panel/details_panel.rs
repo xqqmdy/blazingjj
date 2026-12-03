@@ -36,8 +36,8 @@ use tracing::trace;
 
 use super::MouseInput;
 use super::PanelMouseInput;
-use crate::event::CLICK_PAUSE;
 use crate::event::Mouse;
+use crate::event::CLICK_PAUSE;
 use crate::keybinds::DetailsPanelEvent;
 use crate::theme::Role;
 use crate::ui::styles::panel_block;
@@ -776,7 +776,11 @@ impl DetailsPanel {
     }
 
     fn content_columns(area: Rect) -> u16 {
-        if area.is_empty() { 0 } else { area.width }
+        if area.is_empty() {
+            0
+        } else {
+            area.width
+        }
     }
 
     /// Return number of rows available for content at last call to render.
@@ -785,10 +789,24 @@ impl DetailsPanel {
         self.content_rect.height
     }
 
+    /// Line of the content the middle row of the panel showed at the last
+    /// frame.
+    pub fn center_line(&self) -> u16 {
+        self.top_line().saturating_add(self.rows() / 2)
+    }
+
     /// Move the scroll anchor to a line the current panel can show.
     pub fn scroll_to(&mut self, line_no: u16) {
         self.clear_mark();
         self.scroll = line_no.min(self.last_top_line());
+    }
+
+    /// Aim the scroll anchor at `line_no` even if the content drawn so far
+    /// is too short to show it. The next rendering clamps it to what it can
+    /// show, which is where the content about to arrive comes in.
+    pub fn set_scroll_anchor(&mut self, line_no: u16) {
+        self.clear_mark();
+        self.scroll = line_no;
     }
 
     fn last_top_line(&self) -> u16 {

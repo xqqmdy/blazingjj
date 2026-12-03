@@ -332,6 +332,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `{` and `}` keep what the middle of the panel shows in place, rather than
+  letting the lines the new context adds above it push it down.
 - Repaint cells that wide characters no longer cover to prevent stray colors
   and shifted borders in terminals such as Neovim's.
 - A terminal resize or diff expansion requests a new rendering at the panel's
